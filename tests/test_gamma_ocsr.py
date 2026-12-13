@@ -217,3 +217,104 @@ def test_rerank_beams_respects_per_item_timeout():
         per_item_timeout_s=5.0,
     )
     assert res.cxsmiles == "CCOC(C)=O"
+
+
+def test_delta_v2_2_tokenizer_and_eta_hapticity_roundtrip_and_graph():
+    from gamma_ocsr import (
+        evaluate_plausibility,
+        expand_odan_beta_esmiles,
+        is_n4_macrocycle_metal,
+        make_gamma_v2_tokenizer,
+    )
+
+    tok222 = OdanBetaTokenizer()
+    tok224 = make_gamma_v2_tokenizer()
+    assert len(tok222) == 222
+    assert len(tok224) == 224
+    assert tok224.tok2id["<h>"] == 222
+    assert tok224.tok2id["</h>"] == 223
+    # IDs 0..221 strictly identical
+    assert tok224.vocab[:222] == tok222.vocab
+
+    # Compact <h> η5-Cp sandwich expands cleanly into dative bonds, valid SMILES, molfile, and 2D graph
+    esmi_eta = "<ord:canon>[Fe+2].c1cc[cH-]c1.c1cc[cH-]c1<sep><h>0:r0</h><h>0:r1</h>"
+    exp = expand_odan_beta_esmiles(esmi_eta)
+    assert exp is not None
+    mol = Chem.MolFromSmiles(exp)
+    assert mol is not None
+    fe = next(a for a in mol.GetAtoms() if a.GetSymbol() == "Fe")
+    assert fe.GetDegree() == 10  # 2x η5-Cp dative bonds restored!
+
+    smi, molfile, is_ring = cxsmiles_to_smiles_and_molfile(exp)
+    assert not is_ring and smi and molfile and "Fe" in smi
+
+    # Reranker handles <h> candidates cleanly
+    ids = tok224.encode(esmi_eta)
+    rr = rerank_beams([(esmi_eta, 0.92, -0.05, ids)], tok224)
+    assert rr.cxsmiles and rr.is_metal and not rr.is_markush
+
+    # CoordConfHead 2D graph extraction ignores post-<sep> <h> tokens cleanly
+    coords = [(0.1 + 0.05 * i, 0.2 + 0.03 * i) for i in range(11)]
+    ids_c, _, cxy = tok224.encode_with_coords(esmi_eta, coords)
+    atoms, bonds = extract_graph_from_esmiles(
+        raw_esmiles=esmi_eta,
+        token_ids=ids_c,
+        xy_trace=cxy,
+        conf_trace=[0.95] * len(ids_c),
+        width=200,
+        height=200,
+        rx=1.0,
+        ry=1.0,
+        tok=tok224,
+    )
+    assert len(atoms) == 11
+    assert atoms[0]["atom_symbol"] == "[Fe+2]"
+
+    # Generic metal chimera check (`M` bonded to concrete metal)
+    pl = evaluate_plausibility("*[Mn](Cl)Cl |$M;;;$|")
+    assert "generic_metal_chimera" in pl.tier1_reasons
+
+    # New Delta abbreviations & n_attach=0 multipliers
+    assert resolve_abbreviation_to_star("BF3K", n_attach=1) is not None
+    assert resolve_abbreviation_to_star("Troc", n_attach=1) is not None
+    assert resolve_abbreviation_to_star("(OCH2CH2)3OMe", n_attach=1) is not None
+    assert resolve_abbreviation_to_star("2HCl", n_attach=0) == "Cl.Cl"
+
+    # N4 macrocycle detector on Cu-porphyrin
+    porph = Chem.MolFromSmiles(
+        "Cc1ccc(C2=C3C=CC4=[N]3->[Cu]35<-[N]6=C(C=CC6=C4)C(c4ccc(C)cc4)=C4C=CC(=[N]->34)C(C=O)=C3C=CC2=[N]->53)cc1"
+    )
+    assert porph is not None
+    cu = next(a for a in porph.GetAtoms() if a.GetSymbol() == "Cu")
+    assert is_n4_macrocycle_metal(porph, cu)
+
+    # Metal Markush preserves CXSMILES labels through reranker AND V2000 A-line aliases in molfile
+    esmi_mm = "<ord:canon>*C1[O][Rh]234(<-*)[O]C(*)=[O]->[Rh]2(<-*)(<-[O]=1)(<-[O]=C(*)[O]3)<-[O]=C(*)[O]4<sep><a>0:R</a><a>1:L</a><a>2:R</a><a>3:L</a><a>4:R</a><a>5:R</a>"
+    rr_mm = rerank_beams([(esmi_mm, 0.90, -0.1, tok224.encode(esmi_mm))], tok224)
+    assert rr_mm.is_metal and rr_mm.is_markush
+    assert "|$" in rr_mm.cxsmiles and "R" in rr_mm.cxsmiles and "L" in rr_mm.cxsmiles
+    smi_mm, mb_mm, is_ring_mm = cxsmiles_to_smiles_and_molfile(rr_mm.cxsmiles)
+    assert not is_ring_mm and "->" in smi_mm and "\nA " in mb_mm
+    m_rt = Chem.MolFromMolBlock(mb_mm, sanitize=False)
+    assert m_rt is not None
+    rt_aliases = sorted(a.GetProp("molFileAlias") for a in m_rt.GetAtoms() if a.HasProp("molFileAlias"))
+    assert rt_aliases == ["L", "L", "R", "R", "R", "R"]
+
+
+def test_mol_gate_head_optional_architecture():
+    try:
+        import torch
+        from gamma_ocsr import DeltaOCSR, GammaOCSR
+        from gamma_ocsr.beta_model import ChemGraphHead
+    except ImportError as exc:
+        import pytest
+        pytest.skip(f"optional dep missing: {exc}")
+
+    assert DeltaOCSR is GammaOCSR
+    head = ChemGraphHead(d_model=64, hidden=32, use_ion_charge_head=True, use_mol_gate_head=True).eval()
+    tokens = torch.randn(2, 16, 64)
+    with torch.inference_mode():
+        c16, p98, q3, mg = head.forward_with_heads(tokens)
+        c16_b, p98_b, q3_b = head.forward_with_charge(tokens)
+    assert c16.shape == (2, 16) and p98.shape == (2, 98) and q3.shape == (2, 3) and mg.shape == (2,)
+    assert torch.allclose(c16, c16_b) and torch.allclose(p98, p98_b) and torch.allclose(q3, q3_b)

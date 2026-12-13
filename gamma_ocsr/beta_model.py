@@ -66,9 +66,16 @@ class ChemGraphHead(nn.Module):
     - `pred_counts_log1p` `(B, 16)`: Masked per-patch Softplus atom density summation + global topological context.
     """
 
-    def __init__(self, d_model: int = 384, hidden: int = 256, use_ion_charge_head: bool = False) -> None:
+    def __init__(
+        self,
+        d_model: int = 384,
+        hidden: int = 256,
+        use_ion_charge_head: bool = False,
+        use_mol_gate_head: bool = False,
+    ) -> None:
         super().__init__()
         self.use_ion_charge_head = bool(use_ion_charge_head)
+        self.use_mol_gate_head = bool(use_mol_gate_head)
         self.patch_trunk = nn.Sequential(
             RMSNorm(d_model),
             nn.Linear(d_model, hidden),
@@ -85,6 +92,15 @@ class ChemGraphHead(nn.Module):
             self.charge_patch = None
             self.charge_global = None
         self.last_ion_charge_logits: Optional[torch.Tensor] = None
+
+        # Optional decoupled 1-logit binary 2D-molecule gate (`642` params, detached input)
+        if self.use_mol_gate_head:
+            self.mol_gate_patch = nn.Linear(hidden, 1)
+            self.mol_gate_global = nn.Linear(d_model, 1)
+        else:
+            self.mol_gate_patch = None
+            self.mol_gate_global = None
+        self.last_mol_gate_logits: Optional[torch.Tensor] = None
 
         # 14 localized atom/placeholder channels summed across valid spatial patches
         self.local_density = nn.Linear(hidden, 14)
@@ -106,6 +122,11 @@ class ChemGraphHead(nn.Module):
             nn.init.zeros_(self.charge_patch.bias)
             nn.init.trunc_normal_(self.charge_global.weight, std=0.02)
             nn.init.zeros_(self.charge_global.bias)
+        if self.mol_gate_patch is not None and self.mol_gate_global is not None:
+            nn.init.trunc_normal_(self.mol_gate_patch.weight, std=0.02)
+            nn.init.zeros_(self.mol_gate_patch.bias)
+            nn.init.trunc_normal_(self.mol_gate_global.weight, std=0.02)
+            nn.init.constant_(self.mol_gate_global.bias, 3.0)
         nn.init.trunc_normal_(self.local_density.weight, std=0.02)
         nn.init.constant_(self.local_density.bias, -4.0)
         for m in self.count_refine.modules():
@@ -114,11 +135,11 @@ class ChemGraphHead(nn.Module):
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
 
-    def forward_with_charge(
+    def forward_with_heads(
         self, tokens: torch.Tensor, vis_pad_mask: Optional[torch.Tensor] = None
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        """Return `(pred_counts_log1p [B, 16], pred_presence_logits [B, 98], pred_ion_charge_logits [B, 3] | None)`.
-        Never retains autograd graphs on `self` (only caches detached tensor during inference).
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Return `(pred_counts_log1p [B, 16], pred_presence_logits [B, 98], pred_ion_charge_logits [B, 3] | None, pred_mol_gate_logits [B] | None)`.
+        Never retains autograd graphs on `self` (only caches detached tensors during inference).
         """
         B, N, _ = tokens.shape
         h_p = self.patch_trunk(tokens)  # (B, N, hidden)
@@ -154,10 +175,32 @@ class ChemGraphHead(nn.Module):
         else:
             self.last_ion_charge_logits = None
 
+        pred_mol_gate: Optional[torch.Tensor] = None
+        if self.mol_gate_patch is not None and self.mol_gate_global is not None:
+            mg_map = self.mol_gate_patch(h_p.detach()).squeeze(-1).float()
+            mg_masked = mg_map.masked_fill(vis_pad_mask, -1e4) if vis_pad_mask is not None else mg_map
+            mg_max = mg_masked.max(dim=1).values
+            mg_lse = tau * (torch.logsumexp(mg_masked / tau, dim=1) - n_val.squeeze(-1).log())
+            pred_mol_gate = (
+                0.50 * mg_max
+                + 0.50 * mg_lse
+                + self.mol_gate_global(pooled.detach().to(tokens.dtype)).squeeze(-1).float()
+            )
+            self.last_mol_gate_logits = pred_mol_gate.detach() if (not torch.is_grad_enabled()) else None
+        else:
+            self.last_mol_gate_logits = None
+
         log_sum = torch.log1p(spatial_sum.clamp_min(0.0))
         cnt_in = torch.cat([pooled, log_sum], dim=-1).to(tokens.dtype)
         pred_counts = self.count_refine(cnt_in).float()
         pred_counts = torch.cat([pred_counts[:, :14] + log_sum, pred_counts[:, 14:]], dim=-1)
+        return pred_counts, pred_presence_logits, pred_ion_charge, pred_mol_gate
+
+    def forward_with_charge(
+        self, tokens: torch.Tensor, vis_pad_mask: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Return `(pred_counts_log1p [B, 16], pred_presence_logits [B, 98], pred_ion_charge_logits [B, 3] | None)`."""
+        pred_counts, pred_presence_logits, pred_ion_charge, _ = self.forward_with_heads(tokens, vis_pad_mask)
         return pred_counts, pred_presence_logits, pred_ion_charge
 
     def forward(self, tokens: torch.Tensor, vis_pad_mask: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -197,7 +240,13 @@ def asymmetric_focal_presence_loss(
 class ConvNeXtBetaEncoder(nn.Module):
     """ConvNeXt-Small stages 0..2 (`stride=16`) + Stride-8 high-freq FPN + Per-Patch `ChemGraphHead`."""
 
-    def __init__(self, d_model: int = 384, pretrained_ckpt: Optional[Path] = None, use_ion_charge_head: bool = False) -> None:
+    def __init__(
+        self,
+        d_model: int = 384,
+        pretrained_ckpt: Optional[Path] = None,
+        use_ion_charge_head: bool = False,
+        use_mol_gate_head: bool = False,
+    ) -> None:
         super().__init__()
         self.backbone = timm.create_model(
             "convnext_small.fb_in22k_ft_in1k_384",
@@ -220,18 +269,30 @@ class ConvNeXtBetaEncoder(nn.Module):
         self.s8_gate = nn.Parameter(torch.tensor(0.15))
         self.out_norm = RMSNorm(d_model)
         self.pos_2d = Fourier2DPosEmbed(d_model=d_model)
-        self.chem_graph_head = ChemGraphHead(d_model=d_model, use_ion_charge_head=use_ion_charge_head)
+        self.chem_graph_head = ChemGraphHead(
+            d_model=d_model,
+            use_ion_charge_head=use_ion_charge_head,
+            use_mol_gate_head=use_mol_gate_head,
+        )
 
     def freeze_early_stages(self, freeze: bool = True) -> None:
         for name, p in self.backbone.named_parameters():
             if name.startswith(("stem", "stages_0", "stages_1")):
                 p.requires_grad_(not freeze)
 
-    def forward_with_charge(
+    def forward_with_heads(
         self,
         pixel_values: torch.Tensor,
         valid_grid_hw: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.Tensor],
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+    ]:
         f8, f16 = self.backbone(pixel_values)
         s8_fused = self.s8_down(f8)
         feat = f16 + self.s8_gate.to(f16.dtype) * s8_fused
@@ -247,7 +308,19 @@ class ConvNeXtBetaEncoder(nn.Module):
             valid2d = (ys < valid_grid_hw[:, 0].view(B, 1, 1)) & (xs < valid_grid_hw[:, 1].view(B, 1, 1))
             vis_pad_mask = ~valid2d.view(B, H16 * W16)
 
-        pred_counts, pred_presence, pred_ion_charge = self.chem_graph_head.forward_with_charge(tokens, vis_pad_mask)
+        pred_counts, pred_presence, pred_ion_charge, pred_mol_gate = self.chem_graph_head.forward_with_heads(
+            tokens, vis_pad_mask
+        )
+        return tokens, pos, vis_pad_mask, pred_counts, pred_presence, pred_ion_charge, pred_mol_gate
+
+    def forward_with_charge(
+        self,
+        pixel_values: torch.Tensor,
+        valid_grid_hw: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        tokens, pos, vis_pad_mask, pred_counts, pred_presence, pred_ion_charge, _ = self.forward_with_heads(
+            pixel_values, valid_grid_hw
+        )
         return tokens, pos, vis_pad_mask, pred_counts, pred_presence, pred_ion_charge
 
     def forward(
@@ -323,8 +396,16 @@ class _SharedDecodeGraphRunner:
             self.ws_pos_t = torch.zeros((1,), device=self.device, dtype=torch.long)
             self.ws_arange_cap = torch.arange(self.cap, device=self.device, dtype=torch.long).view(1, 1, 1, self.cap)
             self.ws_self_mask = torch.zeros((1, 1, 1, self.cap), device=self.device, dtype=dtype)
+            self.ws_out_l = torch.zeros((self.bk_max, model.vocab_size), device=self.device, dtype=dtype)
+            self.ws_out_c = torch.zeros((self.bk_max, 3), device=self.device, dtype=dtype)
             self._zero_s = torch.zeros((), device=self.device, dtype=dtype)
             self._neginf_s = torch.tensor(float("-inf"), device=self.device, dtype=dtype)
+            self._rope_cos = (
+                model.rope_cos if model.rope_cos.dtype == dtype else model.rope_cos.to(dtype).contiguous()
+            )
+            self._rope_sin = (
+                model.rope_sin if model.rope_sin.dtype == dtype else model.rope_sin.to(dtype).contiguous()
+            )
 
     @staticmethod
     def _next_bucket(n: int, buckets: Tuple[int, ...]) -> int:
@@ -359,11 +440,13 @@ class _SharedDecodeGraphRunner:
         ck_views = [t[:b_bucket] for t in self.ws_cross_k]
         cv_views = [t[:b_bucket] for t in self.ws_cross_v]
         vm_view = self.ws_vis_mask[:b_bucket] if has_vis_mask else None
-        rope_cos = m.rope_cos if m.rope_cos.dtype == self.dtype else m.rope_cos.to(self.dtype)
-        rope_sin = m.rope_sin if m.rope_sin.dtype == self.dtype else m.rope_sin.to(self.dtype)
+        out_l_view = self.ws_out_l[:bk]
+        out_c_view = self.ws_out_c[:bk]
+        rope_cos = self._rope_cos
+        rope_sin = self._rope_sin
         shared_beam_cross = beam_k > 1
 
-        def _body() -> Tuple[torch.Tensor, torch.Tensor]:
+        def _body() -> None:
             torch.where(self.ws_arange_cap <= self.ws_pos_t, self._zero_s, self._neginf_s, out=self.ws_self_mask)
             x = m.embed_tokens(tok_view)
             cos = rope_cos.index_select(2, self.ws_pos_t)
@@ -389,9 +472,11 @@ class _SharedDecodeGraphRunner:
 
                 x = x + layer.ffn(layer.norm3(x))
             h_last = m.final_norm(x[:, -1, :])
-            return m.lm_head(h_last), m.coord_conf_head(h_last)
+            out_l_view.copy_(m.lm_head(h_last))
+            out_c_view.copy_(m.coord_conf_head(h_last))
 
-        # Save live KV prefix at pos=0..1 before warmup clobbers pos=0; capture at a safe dummy pos
+        # Drain all prior work on the device before touching shared workspace / graph pool during one-time capture.
+        torch.cuda.synchronize(self.device)
         saved_pos = int(self.ws_pos_t.item())
         self.ws_pos_t.fill_(self.cap - 1)
         self.ws_tok_in[:bk].zero_()
@@ -400,14 +485,15 @@ class _SharedDecodeGraphRunner:
         amp_ctx, _ = m._inference_amp_and_dtype(self.device)
         with torch.cuda.stream(cap_stream), torch.inference_mode(), amp_ctx:
             for _ in range(3):
-                out_l, out_c = _body()
-        torch.cuda.current_stream(self.device).wait_stream(cap_stream)
+                _body()
+        cap_stream.synchronize()
 
         g = torch.cuda.CUDAGraph()
-        with torch.inference_mode(), amp_ctx, torch.cuda.graph(g, pool=self.pool):
-            out_l, out_c = _body()
+        with torch.inference_mode(), amp_ctx, torch.cuda.graph(g, pool=self.pool, stream=cap_stream):
+            _body()
+        cap_stream.synchronize()
         self.ws_pos_t.fill_(saved_pos)
-        entry = (g, out_l, out_c)
+        entry = (g, out_l_view, out_c_view)
         self.graphs[key] = entry
         return entry
 
@@ -446,6 +532,7 @@ class OdanBetaOCSRModel(nn.Module):
         max_seq_len: int = 576,
         pretrained_backbone: Optional[Path] = None,
         use_ion_charge_head: bool = False,
+        use_mol_gate_head: bool = False,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
@@ -453,11 +540,13 @@ class OdanBetaOCSRModel(nn.Module):
         self.n_layers = n_layers
         self.head_dim = d_model // n_heads
         self.use_ion_charge_head = bool(use_ion_charge_head)
+        self.use_mol_gate_head = bool(use_mol_gate_head)
 
         self.encoder = ConvNeXtBetaEncoder(
             d_model=d_model,
             pretrained_ckpt=pretrained_backbone,
             use_ion_charge_head=use_ion_charge_head,
+            use_mol_gate_head=use_mol_gate_head,
         )
         self.embed_tokens = nn.Embedding(vocab_size, d_model)
         self.layers = nn.ModuleList([OdanDecoderLayer(d_model, n_heads, ffn_dim, dropout) for _ in range(n_layers)])

@@ -55,6 +55,22 @@ EXPLICIT_STAR_0: Dict[str, str] = {
     "TFA-": "O=C([O-])C(F)(F)F",
     "OAc-": "CC(=O)[O-]",
     "AcO-": "CC(=O)[O-]",
+    "HCl": "Cl",
+    "HBr": "Br",
+    "HI": "I",
+    "H2O": "O",
+    "Cl-": "[Cl-]",
+    "Br-": "[Br-]",
+    "I-": "[I-]",
+    "F-": "[F-]",
+    "Na+": "[Na+]",
+    "K+": "[K+]",
+    "Li+": "[Li+]",
+    "Cs+": "[Cs+]",
+    "NH4+": "[NH4+]",
+    "TFA": "O=C(O)C(F)(F)F",
+    "HCO2H": "O=CO",
+    "AcOH": "CC(=O)O",
 }
 
 # Monodentate neutral dative donor ligands (`n_attach == 1` via `donor -> *` dative bond to metal)
@@ -126,10 +142,64 @@ EXPLICIT_STAR_1: Dict[str, str] = {
     "OAc": "*OC(=O)C", "AcO": "*OC(=O)C",
     "OBz": "*OC(=O)c1ccccc1", "BzO": "*OC(=O)c1ccccc1",
     "OPiv": "*OC(=O)C(C)(C)C", "PivO": "*OC(=O)C(C)(C)C",
+    "Lev": "*C(=O)CCC(=O)C", "OLev": "*OC(=O)CCC(=O)C", "LevO": "*OC(=O)CCC(=O)C",
+    "O-Lev": "*OC(=O)CCC(=O)C", "Lev-O": "*OC(=O)CCC(=O)C",
+    "ClAc": "*C(=O)CCl", "OClAc": "*OC(=O)CCl", "ClAcO": "*OC(=O)CCl",
+    "MCA": "*C(=O)CCl", "OMCA": "*OC(=O)CCl", "MCAO": "*OC(=O)CCl",
+    "TCA": "*C(=O)C(Cl)(Cl)Cl", "OTCA": "*OC(=O)C(Cl)(Cl)Cl", "TCAO": "*OC(=O)C(Cl)(Cl)Cl",
+    "NHTCA": "*NC(=O)C(Cl)(Cl)Cl", "TCAHN": "*NC(=O)C(Cl)(Cl)Cl",
+    "Troc": "*C(=O)OCC(Cl)(Cl)Cl", "OTroc": "*OC(=O)OCC(Cl)(Cl)Cl", "TrocO": "*OC(=O)OCC(Cl)(Cl)Cl",
+    "NHTroc": "*NC(=O)OCC(Cl)(Cl)Cl", "TrocHN": "*NC(=O)OCC(Cl)(Cl)Cl",
+    "Nap": "*Cc1ccc2ccccc2c1", "ONap": "*OCc1ccc2ccccc2c1", "NapO": "*OCc1ccc2ccccc2c1",
+    "NAP": "*Cc1ccc2ccccc2c1", "ONAP": "*OCc1ccc2ccccc2c1", "NAPO": "*OCc1ccc2ccccc2c1",
+    "OAlloc": "*OC(=O)OCC=C", "AllocO": "*OC(=O)OCC=C",
+    "OFmoc": "*OC(=O)OCC1c2ccccc2-c2ccccc21", "FmocO": "*OC(=O)OCC1c2ccccc2-c2ccccc21",
+    "OAll": "*OCC=C", "AllO": "*OCC=C", "All": "*CC=C",
+    "BOM": "*COCc1ccccc1", "OBOM": "*OCOCc1ccccc1", "BOMO": "*OCOCc1ccccc1",
+    "OPMP": "*Oc1ccc(OC)cc1", "PMPO": "*Oc1ccc(OC)cc1", "OMP": "*Oc1ccc(OC)cc1", "MPO": "*Oc1ccc(OC)cc1",
+    "NPhth": "*N1C(=O)c2ccccc2C1=O", "PhthN": "*N1C(=O)c2ccccc2C1=O",
+    "STol": "*Sc1ccc(C)cc1", "TolS": "*Sc1ccc(C)cc1",
     "OTf": "*OS(=O)(=O)C(F)(F)F", "TfO": "*OS(=O)(=O)C(F)(F)F",
     "OMs": "*OS(=O)(=O)C", "MsO": "*OS(=O)(=O)C",
     "OTs": "*OS(=O)(=O)c1ccc(C)cc1", "TsO": "*OS(=O)(=O)c1ccc(C)cc1",
     "ONs": "*OS(=O)(=O)c1ccc([N+](=O)[O-])cc1", "NsO": "*OS(=O)(=O)c1ccc([N+](=O)[O-])cc1",
+    "NHMs": "*NS(=O)(=O)C", "MsHN": "*NS(=O)(=O)C",
+    "NHNs": "*NS(=O)(=O)c1ccc([N+](=O)[O-])cc1", "NsHN": "*NS(=O)(=O)c1ccc([N+](=O)[O-])cc1",
+    "Teoc": "*C(=O)OCC[Si](C)(C)C", "SES": "*S(=O)(=O)CC[Si](C)(C)C",
+    "TFAc": "*C(=O)C(F)(F)F",
+    "BF3K": "*[B-](F)(F)F.[K+]", "KBF3": "*[B-](F)(F)F.[K+]",
+    "BMIDA": "*[B-]12OC(=O)C[N+]1(C)CC(=O)O2",
+    "Bcat": "*B1Oc2ccccc2O1", "Bdan": "*B1Nc2cccc3cccc(c23)N1", "Bneop": "*B1OCC(C)(C)CO1",
+    "SnBu3": "*[Sn](CCCC)(CCCC)CCCC", "Bu3Sn": "*[Sn](CCCC)(CCCC)CCCC",
+    "SnMe3": "*[Sn](C)(C)C", "Me3Sn": "*[Sn](C)(C)C",
+    "MgBr": "*[Mg]Br", "MgCl": "*[Mg]Cl", "ZnBr": "*[Zn]Br", "ZnCl": "*[Zn]Cl",
+    "NHP": "*C(=O)ON1C(=O)c2ccccc2C1=O",
+    "OSu": "*ON1C(=O)CCC1=O", "ONSu": "*ON1C(=O)CCC1=O",
+    "OBt": "*On1nnc2ccccc21", "OPfp": "*Oc1c(F)c(F)c(F)c(F)c1F",
+    "N(iPr)2": "*N(C(C)C)C(C)C", "NiPr2": "*N(C(C)C)C(C)C", "iPr2N": "*N(C(C)C)C(C)C",
+    "CD3": "*C([2H])([2H])[2H]", "D3C": "*C([2H])([2H])[2H]",
+    "OCD3": "*OC([2H])([2H])[2H]", "D3CO": "*OC([2H])([2H])[2H]",
+    "D": "*[2H]", "T": "*[3H]",
+    "OD": "*O[2H]", "DO": "*O[2H]",
+    "ND2": "*N([2H])[2H]", "D2N": "*N([2H])[2H]",
+    "NHD": "*N[2H]", "DHN": "*N[2H]",
+    "CD2H": "*C([2H])[2H]",
+    "C6D5": "*c1c([2H])c([2H])c([2H])c([2H])c1[2H]", "D5C6": "*c1c([2H])c([2H])c([2H])c([2H])c1[2H]",
+    "PO(OH)2": "*P(=O)(O)O", "(HO)2OP": "*P(=O)(O)O", "PO3H2": "*P(=O)(O)O",
+    "PO3POM2": "*P(=O)(OCOC(=O)C(C)(C)C)OCOC(=O)C(C)(C)C",
+    "N(Boc)2": "*N(C(=O)OC(C)(C)C)C(=O)OC(C)(C)C", "(Boc)2N": "*N(C(=O)OC(C)(C)C)C(=O)OC(C)(C)C",
+    "NHCOCH3": "*NC(=O)C", "CH3CONH": "*NC(=O)C",
+    "CO2CH2Ph": "*C(=O)OCc1ccccc1", "PhCH2O2C": "*C(=O)OCc1ccccc1", "COOCH2Ph": "*C(=O)OCc1ccccc1",
+    "ONa": "*[O-].[Na+]", "NaO": "*[O-].[Na+]",
+    "OK": "*[O-].[K+]", "KO": "*[O-].[K+]",
+    "OLi": "*[O-].[Li+]", "LiO": "*[O-].[Li+]",
+    "CO2Na": "*C(=O)[O-].[Na+]", "NaO2C": "*C(=O)[O-].[Na+]", "COONa": "*C(=O)[O-].[Na+]", "NaOOC": "*C(=O)[O-].[Na+]",
+    "CO2K": "*C(=O)[O-].[K+]", "KO2C": "*C(=O)[O-].[K+]", "COOK": "*C(=O)[O-].[K+]",
+    "SO3Na": "*S(=O)(=O)[O-].[Na+]", "NaO3S": "*S(=O)(=O)[O-].[Na+]",
+    "SO3K": "*S(=O)(=O)[O-].[K+]", "KO3S": "*S(=O)(=O)[O-].[K+]",
+    "SO3H": "*S(=O)(=O)O", "HO3S": "*S(=O)(=O)O",
+    "PO3Na2": "*P(=O)([O-])[O-].[Na+].[Na+]",
+    "SCN": "*SC#N", "NCS": "*N=C=S", "NCO": "*N=C=O",
     "OTBS": "*O[Si](C)(C)C(C)(C)C", "TBSO": "*O[Si](C)(C)C(C)(C)C",
     "OTBDMS": "*O[Si](C)(C)C(C)(C)C", "TBDMSO": "*O[Si](C)(C)C(C)(C)C",
     "OTIPS": "*O[Si](C(C)C)(C(C)C)C(C)C", "TIPSO": "*O[Si](C(C)C)(C(C)C)C(C)C",
@@ -393,12 +463,35 @@ def _parse_stoichiometric_formula(lab: str, n_attach: int) -> Optional[str]:
                     if tail == "CF3":
                         return "*" + "C(F)(F)" * n + "C(F)(F)F"
 
+        # 6b. Repeated PEG terminal chains: (OCH2CH2){n}{Tail} / (CH2CH2O){n}{Tail}
+        for pat, unit, n_grp, tail_grp in [
+            (r"[\(\[]OCH2CH2[\)\]](\d+)(.+)", "OCC", 1, 2),
+            (r"[\(\[]CH2CH2O[\)\]](\d+)(.+)", "CCO", 1, 2),
+            (r"(.+?)[\(\[]OCH2CH2[\)\]](\d+)", "CCO", 2, 1),
+            (r"(.+?)[\(\[]CH2CH2O[\)\]](\d+)", "OCC", 2, 1),
+        ]:
+            m = re.fullmatch(pat, s)
+            if m:
+                n, tail = int(m.group(n_grp)), m.group(tail_grp)
+                if 1 <= n <= 100:
+                    if tail in ("H",):
+                        return "*" + unit * n
+                    if tail in ("OH", "HO") and not unit.endswith("O"):
+                        return "*" + unit * n + "O"
+                    if tail in ("OMe", "MeO", "OCH3", "H3CO") and not unit.endswith("O"):
+                        return "*" + unit * n + "OC"
+                    if tail in ("Me", "CH3", "H3C"):
+                        return "*" + unit * n + "C"
+                    tail_star = resolve_abbreviation_to_star(tail, n_attach=1)
+                    if tail_star and tail_star.count("*") == 1:
+                        return _join_two_star_fragments("*" + unit * n + "*", tail_star)
+
     elif n_attach == 2:
         # Divalent linkers: ?N, (CH2){n}, [CH2]{n}, (CF2){n}, (CH2CH2O){n}, (OCH2CH2){n}
         m = re.fullmatch(r"(?:\?(\d+)|[\(\[]CH2[\)\]](\d+))", s)
         if m:
             n = int(m.group(1) or m.group(2))
-            if 1 <= n <= 60:
+            if 1 <= n <= 100:
                 return "*" + "C" * n + "*"
         m = re.fullmatch(r"[\(\[]CF2[\)\]](\d+)", s)
         if m:
@@ -408,12 +501,12 @@ def _parse_stoichiometric_formula(lab: str, n_attach: int) -> Optional[str]:
         m = re.fullmatch(r"\((?:CH2CH2O|C2H4O)\)(\d+)", s)
         if m:
             n = int(m.group(1))
-            if 1 <= n <= 30:
+            if 1 <= n <= 100:
                 return "*" + "CCO" * n + "*"
         m = re.fullmatch(r"\(OCH2CH2\)(\d+)", s)
         if m:
             n = int(m.group(1))
-            if 1 <= n <= 30:
+            if 1 <= n <= 100:
                 return "*" + "OCC" * n + "*"
 
     return None
@@ -452,7 +545,16 @@ def resolve_abbreviation_to_star(raw_label: str, n_attach: int = 1, is_dative: b
     if not lab:
         return None
     if n_attach == 0:
-        return EXPLICIT_STAR_0.get(lab)
+        lab0 = lab.lstrip("·•. ")
+        if lab0 in EXPLICIT_STAR_0:
+            return EXPLICIT_STAR_0[lab0]
+        m_mult = re.fullmatch(r"([2-6])\s*(.+)", lab0)
+        if m_mult:
+            cnt = int(m_mult.group(1))
+            base0 = EXPLICIT_STAR_0.get(m_mult.group(2).strip())
+            if base0:
+                return ".".join([base0] * cnt)
+        return None
     if n_attach == 1 and is_dative:
         if lab in DATIVE_STAR_1:
             return DATIVE_STAR_1[lab]

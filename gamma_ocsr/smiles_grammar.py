@@ -19,8 +19,16 @@ from .beta_esmiles import OdanBetaTokenizer
 from .spatial_esmiles import PREFIX_CANON, PREFIX_SPATIAL
 
 _BOND_TOKS = {"-", "=", "#", ":", "/", "\\", "->", "<-"}
+_DATIVE_TOKS = {"->", "<-"}
 _RING_TOKS = {str(d) for d in range(1, 10)} | {f"%{i}" for i in range(10, 40)}
 _ORGANIC_ATOM_TOKS = {"B", "C", "N", "O", "P", "S", "F", "Cl", "Br", "I", "b", "c", "n", "o", "p", "s", "*"}
+# Safe covalent-valence caps for unbracketed organic-subset atoms (dative `->`/`<-` add 0 covalent valence!).
+# Bracketed `[...]`, `B`/`b`, `P`/`p`, `S`/`s`, and metals are uncapped so hypervalent/organometallic forms always pass.
+_ORGANIC_COV_VAL_CAP = {"C": 4, "c": 4, "N": 5, "n": 4, "O": 2, "o": 2, "F": 1, "Cl": 1, "Br": 1, "I": 1}
+_ORGANIC_COV_DEG_CAP = {"C": 4, "c": 3, "n": 3, "O": 2, "o": 2, "F": 1, "Cl": 1, "Br": 1, "I": 1}
+_OPEN_META_TAGS = ("<a>", "<r>", "<c>", "<d>", "<h>")
+_CLOSE_META_TAGS = ("</a>", "</r>", "</c>", "</d>", "</h>")
+_OPEN_TO_CLOSE_TAG = dict(zip(_OPEN_META_TAGS, _CLOSE_META_TAGS))
 
 
 @dataclass
@@ -36,9 +44,17 @@ class _TokSets:
     r_brack: int
     dot_id: int
     bond_ids: Tuple[int, ...]
+    dative_ids: Tuple[int, ...]
+    double_id: int
+    triple_id: int
     ring_id_to_key: Dict[int, str]
     atom_start_ids: Tuple[int, ...]
     ext_tag_ids: Tuple[int, ...]
+    open_meta_ids: Tuple[int, ...]
+    close_meta_ids: Tuple[int, ...]
+    open_tag_to_close_id: Dict[str, int]
+    sg_open_id: int
+    pipe_id: int
     id2tok: Dict[int, str]
     special_body_ban: Tuple[int, ...]
 
@@ -47,14 +63,18 @@ _CACHE: Dict[int, _TokSets] = {}
 
 
 def _get_tok_sets(tok: OdanBetaTokenizer) -> _TokSets:
-    key = id(tok)
+    key = (id(tok), len(tok))
     if key in _CACHE:
         return _CACHE[key]
     t2i = tok.tok2id
     bond_ids = tuple(t2i[t] for t in sorted(_BOND_TOKS) if t in t2i)
+    dative_ids = tuple(t2i[t] for t in sorted(_DATIVE_TOKS) if t in t2i)
     ring_id_to_key = {t2i[t]: t for t in sorted(_RING_TOKS) if t in t2i}
     atom_start_ids = tuple(t2i[t] for t in sorted(_ORGANIC_ATOM_TOKS) if t in t2i) + (t2i["["],)
-    ext_tags = [t2i[t] for t in ("<a>", "</a>", "<r>", "</r>", "<c>", "</c>", "<d>", "</d>", "<h>", "</h>", "|Sg:") if t in t2i]
+    ext_tags = [t2i[t] for t in (*_OPEN_META_TAGS, *_CLOSE_META_TAGS, "|Sg:") if t in t2i]
+    open_meta_ids = tuple(t2i[t] for t in _OPEN_META_TAGS if t in t2i)
+    close_meta_ids = tuple(t2i[t] for t in _CLOSE_META_TAGS if t in t2i)
+    open_tag_to_close_id = {t[1]: t2i[c] for t, c in _OPEN_TO_CLOSE_TAG.items() if t in t2i and c in t2i}
     ban = [tok.pad_token_id, tok.bos_token_id]
     for pt in (PREFIX_SPATIAL, PREFIX_CANON):
         if pt in t2i:
@@ -71,9 +91,17 @@ def _get_tok_sets(tok: OdanBetaTokenizer) -> _TokSets:
         r_brack=t2i["]"],
         dot_id=t2i["."],
         bond_ids=bond_ids,
+        dative_ids=dative_ids,
+        double_id=t2i.get("=", -1),
+        triple_id=t2i.get("#", -1),
         ring_id_to_key=ring_id_to_key,
         atom_start_ids=atom_start_ids,
         ext_tag_ids=tuple(ext_tags),
+        open_meta_ids=open_meta_ids,
+        close_meta_ids=close_meta_ids,
+        open_tag_to_close_id=open_tag_to_close_id,
+        sg_open_id=t2i.get("|Sg:", -1),
+        pipe_id=t2i.get("|", -1),
         id2tok=tok.id2tok,
         special_body_ban=tuple(sorted(set(ban))),
     )
@@ -82,7 +110,7 @@ def _get_tok_sets(tok: OdanBetaTokenizer) -> _TokSets:
 
 
 class SmilesGrammarState:
-    """Compact immutable-style-copyable SMILES syntactic constraint tracker for one beam."""
+    """Compact copyable SMILES syntax + organic covalent-valence + meta-tag constraint tracker for one beam."""
 
     __slots__ = (
         "in_meta",
@@ -90,7 +118,12 @@ class SmilesGrammarState:
         "bracket_len",
         "paren_depth",
         "open_rings",
+        "open_ring_cov_order",
         "ring_bonds_seen",
+        "atom_cov_val",
+        "atom_cov_deg",
+        "atom_cap_val",
+        "atom_cap_deg",
         "next_atom_id",
         "anchor_atom",
         "has_atom",
@@ -98,9 +131,11 @@ class SmilesGrammarState:
         "prev_is_lparen",
         "prev_is_dot",
         "pending_bond",
+        "pending_cov_order",
         "branch_has_atom",
         "atom_stack",
         "open_meta_tag",
+        "in_sg",
     )
 
     def __init__(self) -> None:
@@ -108,10 +143,15 @@ class SmilesGrammarState:
         self.in_bracket: bool = False
         self.bracket_len: int = 0
         self.paren_depth: int = 0
-        # ring_key -> (opening_atom_id, has_explicit_bond_str)
         self.open_rings: Dict[str, int] = {}
+        # covalent bond order reserved on opening atom (0 for dative ->/<-, 1 single/arom, 2 =, 3 #)
+        self.open_ring_cov_order: Dict[str, int] = {}
         # forbid duplicate bond between exact same unordered atom pair via ring closures
         self.ring_bonds_seen: Set[Tuple[int, int]] = set()
+        self.atom_cov_val: Dict[int, int] = {}
+        self.atom_cov_deg: Dict[int, int] = {}
+        self.atom_cap_val: Dict[int, int] = {}
+        self.atom_cap_deg: Dict[int, int] = {}
         self.next_atom_id: int = 0
         self.anchor_atom: int = -1
         self.has_atom: bool = False
@@ -119,9 +159,11 @@ class SmilesGrammarState:
         self.prev_is_lparen: bool = False
         self.prev_is_dot: bool = False
         self.pending_bond: bool = False
+        self.pending_cov_order: int = 1
         self.branch_has_atom: List[bool] = []
         self.atom_stack: List[int] = []
         self.open_meta_tag: Optional[str] = None
+        self.in_sg: bool = False
 
     def clone(self) -> "SmilesGrammarState":
         s = SmilesGrammarState.__new__(SmilesGrammarState)
@@ -130,7 +172,12 @@ class SmilesGrammarState:
         s.bracket_len = self.bracket_len
         s.paren_depth = self.paren_depth
         s.open_rings = dict(self.open_rings)
+        s.open_ring_cov_order = dict(self.open_ring_cov_order)
         s.ring_bonds_seen = set(self.ring_bonds_seen)
+        s.atom_cov_val = dict(self.atom_cov_val)
+        s.atom_cov_deg = dict(self.atom_cov_deg)
+        s.atom_cap_val = dict(self.atom_cap_val)
+        s.atom_cap_deg = dict(self.atom_cap_deg)
         s.next_atom_id = self.next_atom_id
         s.anchor_atom = self.anchor_atom
         s.has_atom = self.has_atom
@@ -138,10 +185,25 @@ class SmilesGrammarState:
         s.prev_is_lparen = self.prev_is_lparen
         s.prev_is_dot = self.prev_is_dot
         s.pending_bond = self.pending_bond
+        s.pending_cov_order = self.pending_cov_order
         s.branch_has_atom = list(self.branch_has_atom)
         s.atom_stack = list(self.atom_stack)
         s.open_meta_tag = self.open_meta_tag
+        s.in_sg = self.in_sg
         return s
+
+    def _add_cov_bond(self, aid: int, cov_order: int) -> None:
+        if aid < 0 or cov_order <= 0:
+            return
+        self.atom_cov_val[aid] = self.atom_cov_val.get(aid, 0) + cov_order
+        self.atom_cov_deg[aid] = self.atom_cov_deg.get(aid, 0) + 1
+
+    def _rem_cap(self, aid: int) -> Tuple[int, int]:
+        if aid < 0:
+            return 99, 99
+        rv = self.atom_cap_val.get(aid, 99) - self.atom_cov_val.get(aid, 0)
+        rd = self.atom_cap_deg.get(aid, 99) - self.atom_cov_deg.get(aid, 0)
+        return rv, rd
 
     def advance(self, tid: int, ts: _TokSets) -> "SmilesGrammarState":
         s = self.clone()
@@ -151,9 +213,13 @@ class SmilesGrammarState:
         if t in (PREFIX_SPATIAL, PREFIX_CANON):
             return s
         if s.in_meta:
-            if t in ("<a>", "<r>", "<c>", "<d>", "<h>"):
+            if s.open_meta_tag is None and tid == ts.sg_open_id:
+                s.in_sg = True
+            elif s.in_sg and tid == ts.pipe_id:
+                s.in_sg = False
+            elif t in _OPEN_META_TAGS:
                 s.open_meta_tag = t[1]
-            elif t in ("</a>", "</r>", "</c>", "</d>", "</h>"):
+            elif t in _CLOSE_META_TAGS:
                 s.open_meta_tag = None
             return s
 
@@ -167,15 +233,20 @@ class SmilesGrammarState:
                 s.bracket_len = 0
                 new_id = s.next_atom_id
                 s.next_atom_id += 1
+                # Bracketed atoms (metals, charged ions, explicit-H) have uncapped valence (99)
                 if s.has_atom and not s.prev_is_dot and s.anchor_atom >= 0:
                     a, b = (s.anchor_atom, new_id) if s.anchor_atom < new_id else (new_id, s.anchor_atom)
                     s.ring_bonds_seen.add((a, b))
+                    bo = s.pending_cov_order if s.pending_bond else 1
+                    s._add_cov_bond(s.anchor_atom, bo)
+                    s._add_cov_bond(new_id, bo)
                 s.anchor_atom = new_id
                 s.has_atom = True
                 s.prev_is_bond = False
                 s.prev_is_lparen = False
                 s.prev_is_dot = False
                 s.pending_bond = False
+                s.pending_cov_order = 1
                 if s.branch_has_atom:
                     s.branch_has_atom[-1] = True
             else:
@@ -193,6 +264,8 @@ class SmilesGrammarState:
             s.branch_has_atom.append(False)
             s.prev_is_lparen = True
             s.prev_is_bond = False
+            s.pending_bond = False
+            s.pending_cov_order = 1
             return s
 
         if tid == ts.r_paren:
@@ -206,6 +279,7 @@ class SmilesGrammarState:
             s.prev_is_bond = False
             s.prev_is_dot = False
             s.pending_bond = False
+            s.pending_cov_order = 1
             return s
 
         if tid == ts.dot_id:
@@ -214,39 +288,74 @@ class SmilesGrammarState:
             s.prev_is_bond = False
             s.prev_is_lparen = False
             s.pending_bond = False
+            s.pending_cov_order = 1
             return s
 
         if tid in ts.bond_ids:
             s.prev_is_bond = True
             s.pending_bond = True
+            if tid in ts.dative_ids:
+                s.pending_cov_order = 0
+            elif tid == ts.double_id:
+                s.pending_cov_order = 2
+            elif tid == ts.triple_id:
+                s.pending_cov_order = 3
+            else:
+                s.pending_cov_order = 1
             return s
 
         rk = ts.ring_id_to_key.get(tid)
         if rk is not None:
             anchor = s.anchor_atom
+            bo = s.pending_cov_order if s.pending_bond else 1
             if rk in s.open_rings:
                 oa = s.open_rings.pop(rk)
+                open_bo = s.open_ring_cov_order.pop(rk, 1)
+                eff_bo = 0 if (bo == 0 or open_bo == 0) else max(bo, open_bo)
                 if oa >= 0 and anchor >= 0 and oa != anchor:
                     a, b = (oa, anchor) if oa < anchor else (anchor, oa)
                     s.ring_bonds_seen.add((a, b))
+                    if eff_bo == 0:
+                        # Dative ring bond: undo any provisional cov reservation on oa
+                        if open_bo > 0:
+                            s.atom_cov_val[oa] = max(0, s.atom_cov_val.get(oa, 0) - open_bo)
+                            s.atom_cov_deg[oa] = max(0, s.atom_cov_deg.get(oa, 0) - 1)
+                    else:
+                        if eff_bo > open_bo and open_bo > 0:
+                            s.atom_cov_val[oa] = s.atom_cov_val.get(oa, 0) + (eff_bo - open_bo)
+                        elif open_bo == 0:
+                            s._add_cov_bond(oa, eff_bo)
+                        s._add_cov_bond(anchor, eff_bo)
             else:
                 s.open_rings[rk] = anchor
+                s.open_ring_cov_order[rk] = bo
+                if bo > 0:
+                    s._add_cov_bond(anchor, bo)
             s.prev_is_bond = False
             s.pending_bond = False
+            s.pending_cov_order = 1
             return s
 
         if t in _ORGANIC_ATOM_TOKS:
             new_id = s.next_atom_id
             s.next_atom_id += 1
+            if t in _ORGANIC_COV_VAL_CAP:
+                s.atom_cap_val[new_id] = _ORGANIC_COV_VAL_CAP[t]
+            if t in _ORGANIC_COV_DEG_CAP:
+                s.atom_cap_deg[new_id] = _ORGANIC_COV_DEG_CAP[t]
             if s.has_atom and not s.prev_is_dot and s.anchor_atom >= 0:
                 a, b = (s.anchor_atom, new_id) if s.anchor_atom < new_id else (new_id, s.anchor_atom)
                 s.ring_bonds_seen.add((a, b))
+                bo = s.pending_cov_order if s.pending_bond else 1
+                s._add_cov_bond(s.anchor_atom, bo)
+                s._add_cov_bond(new_id, bo)
             s.anchor_atom = new_id
             s.has_atom = True
             s.prev_is_bond = False
             s.prev_is_lparen = False
             s.prev_is_dot = False
             s.pending_bond = False
+            s.pending_cov_order = 1
             if s.branch_has_atom:
                 s.branch_has_atom[-1] = True
             return s
@@ -254,15 +363,30 @@ class SmilesGrammarState:
         return s
 
     def forbidden_ids(self, ts: _TokSets, remaining_steps: int) -> List[int]:
-        """Return token IDs guaranteed to break SMILES syntax at the current step."""
+        """Return token IDs guaranteed to break SMILES syntax, organic covalent valence, or meta-tag balance."""
         bad: List[int] = list(ts.special_body_ban)
         if self.in_meta:
             bad.append(ts.sep_id)
-            if self.open_meta_tag is not None:
+            if self.in_sg:
                 bad.append(ts.eos_id)
+                bad.extend(ts.open_meta_ids)
+                bad.extend(ts.close_meta_ids)
+                if ts.sg_open_id >= 0:
+                    bad.append(ts.sg_open_id)
+            elif self.open_meta_tag is not None:
+                bad.append(ts.eos_id)
+                bad.extend(ts.open_meta_ids)
+                if ts.sg_open_id >= 0:
+                    bad.append(ts.sg_open_id)
+                want_close = ts.open_tag_to_close_id.get(self.open_meta_tag, -1)
+                for cid in ts.close_meta_ids:
+                    if cid != want_close:
+                        bad.append(cid)
+            else:
+                bad.extend(ts.close_meta_ids)
             return bad
 
-        # Inside SMILES body: forbid extension tags (`<a>`, `<r>`, ...) until after `<sep>`
+        # Inside SMILES body: forbid extension tags (`<a>`, `<r>`, `<h>`, ...) until after `<sep>`
         bad.extend(ts.ext_tag_ids)
 
         if self.in_bracket:
@@ -280,6 +404,11 @@ class SmilesGrammarState:
             bad.append(ts.sep_id)
             bad.append(ts.eos_id)
 
+        # Remaining covalent valence/degree on current anchor atom (if unbracketed organic subset)
+        rem_val, rem_deg = self._rem_cap(self.anchor_atom) if (self.has_atom and not self.prev_is_dot) else (99, 99)
+        anchor_cov_full = (rem_val <= 0) or (rem_deg <= 0)
+        pending_bo = self.pending_cov_order if self.pending_bond else 1
+
         # Parenthesis rules
         if self.paren_depth == 0 or self.prev_is_bond or self.prev_is_lparen or self.prev_is_dot:
             bad.append(ts.r_paren)
@@ -292,15 +421,40 @@ class SmilesGrammarState:
         if not self.has_atom or self.prev_is_bond or self.prev_is_lparen or self.prev_is_dot:
             bad.append(ts.dot_id)
 
-        # Bond rules: forbid consecutive bonds or leading bond before first atom
+        # Bond rules: forbid consecutive bonds, leading bond, or covalent bonds exceeding anchor capacity
         if not self.has_atom or self.prev_is_bond or self.prev_is_dot:
             bad.extend(ts.bond_ids)
+        else:
+            if anchor_cov_full:
+                # Covalent capacity full (e.g. aromatic `c` with deg=3 or aliphatic `C` with val=4):
+                # allow only dative bonds (`->`, `<-`), forbid covalent bonds!
+                for bid in ts.bond_ids:
+                    if bid not in ts.dative_ids:
+                        bad.append(bid)
+            else:
+                if rem_val < 2 and ts.double_id >= 0:
+                    bad.append(ts.double_id)
+                if rem_val < 3 and ts.triple_id >= 0:
+                    bad.append(ts.triple_id)
+
+        # Atom-start rules: if anchor has NO remaining covalent capacity and no dative bond is pending,
+        # forbid implicitly bonding a new atom directly onto the saturated anchor!
+        if self.has_atom and not self.prev_is_dot:
+            if pending_bo > 0 and (rem_val < pending_bo or rem_deg < 1):
+                bad.extend(ts.atom_start_ids)
+            elif self.pending_bond and pending_bo >= 2:
+                # Forbid organic atoms whose total cap cannot accept pending `=` or `#` (e.g. `=F`, `#O`)
+                for aid_t in ts.atom_start_ids:
+                    tk = ts.id2tok.get(aid_t, "")
+                    if tk in _ORGANIC_COV_VAL_CAP and _ORGANIC_COV_VAL_CAP[tk] < pending_bo:
+                        bad.append(aid_t)
 
         # Ring-closure rules:
         # 1. Must attach to an existing atom (not at start, after `(`, or after `.`).
         # 2. Cannot close a ring onto the SAME atom that opened it (self-loop!).
         # 3. Cannot create a duplicate bond between two already-bonded atoms.
-        # 4. If `remaining_steps` is tight, forbid opening NEW rings/parens so sequence can close cleanly!
+        # 4. Covalent ring bond must fit remaining valence/degree on BOTH anchor and opening atom.
+        # 5. If `remaining_steps` is tight, forbid opening NEW rings/parens so sequence can close cleanly!
         cant_ring = (not self.has_atom) or self.prev_is_lparen or self.prev_is_dot
         tight_budget = remaining_steps <= (need_close + 4)
         for rid, rkey in ts.ring_id_to_key.items():
@@ -309,15 +463,30 @@ class SmilesGrammarState:
                 continue
             oa = self.open_rings.get(rkey)
             if oa is not None:
-                # Closing an open ring: forbid self-loop or duplicate edge
+                # Closing an open ring: forbid self-loop, duplicate edge, or valence overflow
                 if oa == self.anchor_atom:
                     bad.append(rid)
-                else:
-                    a, b = (oa, self.anchor_atom) if oa < self.anchor_atom else (self.anchor_atom, oa)
-                    if (a, b) in self.ring_bonds_seen:
+                    continue
+                a, b = (oa, self.anchor_atom) if oa < self.anchor_atom else (self.anchor_atom, oa)
+                if (a, b) in self.ring_bonds_seen:
+                    bad.append(rid)
+                    continue
+                open_bo = self.open_ring_cov_order.get(rkey, 1)
+                eff_bo = 0 if (pending_bo == 0 or open_bo == 0) else max(pending_bo, open_bo)
+                if eff_bo > 0:
+                    if rem_val < eff_bo or rem_deg < 1:
                         bad.append(rid)
-            elif tight_budget or len(self.open_rings) >= 14:
-                bad.append(rid)
+                        continue
+                    if eff_bo > open_bo and open_bo > 0:
+                        oa_rv, _ = self._rem_cap(oa)
+                        if oa_rv < (eff_bo - open_bo):
+                            bad.append(rid)
+                            continue
+            else:
+                if tight_budget or len(self.open_rings) >= 24:
+                    bad.append(rid)
+                elif pending_bo > 0 and (rem_val < pending_bo or rem_deg < 1):
+                    bad.append(rid)
 
         if tight_budget:
             bad.append(ts.l_paren)

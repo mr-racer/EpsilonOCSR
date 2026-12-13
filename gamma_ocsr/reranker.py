@@ -80,19 +80,14 @@ def _canonicalize_candidate(
     is_met = _has_metal_in_cxsmiles(exp)
     has_ring_m = (" |" in exp) and (",m:" in exp or " |m:" in exp)
 
-    if is_met and not has_ring_m:
+    if is_met and not is_mk:
         rep, err = canon_v3(exp, enable_option_a=enable_option_a, keep_stereo=True, deadline=deadline)
         if not rep or err:
-            if is_mk:
-                rep = exp
-            else:
-                return None
+            return None
         gk, err_g = canon_v3(rep, enable_option_a=enable_option_a, keep_stereo=False, deadline=deadline)
         if not gk or err_g:
-            gk = canonical_markush_signature(rep, keep_stereo=False) if is_mk else None
-        if not gk:
             return None
-        return rep, gk, True, is_mk
+        return rep, gk, True, False
 
     if is_mk:
         gk = canonical_markush_signature(exp, keep_stereo=True)

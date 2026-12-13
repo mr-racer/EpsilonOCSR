@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gamma-ocsr"
-version = "1.1.0"
-description = "ODAN-OCSR Gamma v1.1 inference engine (organic, organometallic, and Markush OCSR)"
+version = "2.2.0"
+description = "ODAN-OCSR Gamma & Delta OCSR inference engine (organic, organometallic, and Markush OCSR)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

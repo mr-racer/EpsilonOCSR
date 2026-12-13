@@ -33,6 +33,7 @@ from .beta_esmiles import (
     select_order_prefix,
 )
 from .beta_model import OdanBetaOCSRModel
+from .eta_esmiles import make_gamma_v2_tokenizer
 from .image_io import isotropic_pad_to_uint8, normalize_uint8_batch_gpu
 from .spatial_esmiles import PREFIX_CANON, PREFIX_SPATIAL
 
@@ -555,14 +556,19 @@ class OdanBatchPredictor:
         ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
         sd = ck.get("ema") or ck.get("model") or ck
         use_q = bool(ck.get("use_ion_charge_head", any("charge_patch" in k for k in sd)))
-        tok = OdanBetaTokenizer()
+        use_mg = bool(ck.get("use_mol_gate_head", any("mol_gate" in k for k in sd)))
+        lm_w = sd.get("lm_head.weight")
+        ckpt_vocab = int(ck.get("vocab_size", lm_w.shape[0] if lm_w is not None else 222))
+        tok = make_gamma_v2_tokenizer() if ckpt_vocab >= 224 else OdanBetaTokenizer()
         model = OdanBetaOCSRModel(
             vocab_size=len(tok),
             d_model=384,
             n_layers=8,
             n_heads=8,
             ffn_dim=1024,
+            max_seq_len=576 if ckpt_vocab >= 224 else 400,
             use_ion_charge_head=use_q,
+            use_mol_gate_head=use_mg,
         )
         model.load_state_dict(sd, strict=True)
         model.to(device)

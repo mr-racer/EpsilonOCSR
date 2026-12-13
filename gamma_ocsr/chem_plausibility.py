@@ -606,12 +606,25 @@ def evaluate_plausibility(
     t1_uniq = sorted(set(t1))
     # Soft Tier-2 penalty for unstabilized non-bridging sp3 naked `[C]->M` (never touches NHC/CAAC/Grubbs/Schrock/Piers/rNHC!)
     n_unstab_carb = sum(1 for a in mol.GetAtoms() if is_unstabilized_dialkyl_carbene(a))
-    has_metal_star = any(
-        a.GetAtomicNum() == 0 and any(is_metal(nb) for nb in a.GetNeighbors())
-        for a in mol.GetAtoms()
-    )
-    if has_metal_star:
-        # Electron count & formal OS are mathematically undefined when a variable Markush `*` attaches directly to a metal!
+    # Parse atom labels so generic metal centers (`M/Ln/TM`) directly bonded to a concrete metal are flagged as
+    # `generic_metal_chimera` instead of silently bypassing OS/VEC checks via `has_metal_star`!
+    from .beta_esmiles import GENERIC_METAL_CENTER_RE, _parse_cxsmiles_parts, normalize_markush_label
+    _, cx_labels, _ = _parse_cxsmiles_parts(cx_smiles)
+    has_gen_m_chimera = False
+    has_metal_star = False
+    for a in mol.GetAtoms():
+        if a.GetAtomicNum() == 0 and any(is_metal(nb) for nb in a.GetNeighbors()):
+            ai = a.GetIdx()
+            lbl_n = normalize_markush_label(cx_labels[ai]) if ai < len(cx_labels) and cx_labels[ai] else ""
+            if lbl_n and GENERIC_METAL_CENTER_RE.match(lbl_n):
+                has_gen_m_chimera = True
+            else:
+                has_metal_star = True
+    if has_gen_m_chimera:
+        t1.append("generic_metal_chimera")
+        t1_uniq = sorted(set(t1))
+    if has_metal_star and not has_gen_m_chimera:
+        # Electron count & formal OS are mathematically undefined when a variable Markush ligand `*` attaches directly to a metal!
         mean_os_lp = -1.2 * n_unstab_carb
         mean_vec = 0.0
     else:

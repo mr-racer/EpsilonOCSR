@@ -186,9 +186,23 @@ def _mol_to_molfile(mol: Chem.Mol, atom_labels: Optional[Sequence[str]] = None) 
         block = Chem.MolToMolBlock(work)
     except Exception:
         return ""
-    if has_alias and "\nA " not in block:
-        # Fallback if RDKit emitted V3000 (e.g. dative bonds) where `A` lines aren't written
-        return block
+    if has_alias and "\nA " not in block and work.GetNumAtoms() <= 999:
+        # RDKit switches to V3000 when dative bonds (`->`) are present, which omits V2000 `A` alias lines.
+        # Downgrade dative bonds to SINGLE only in the V2000 molblock so downstream `A`-line alias readers
+        # recover exact Markush labels (`R`, `L`, `M`) while `smiles` preserves dative `->` bonds.
+        try:
+            v2k = Chem.RWMol(work)
+            changed = False
+            for b in v2k.GetBonds():
+                if b.GetBondType() in (Chem.BondType.DATIVE, Chem.BondType.DATIVEL, Chem.BondType.DATIVER):
+                    b.SetBondType(Chem.BondType.SINGLE)
+                    changed = True
+            if changed:
+                v2k_block = Chem.MolToMolBlock(v2k.GetMol())
+                if "\nA " in v2k_block:
+                    return v2k_block
+        except Exception:
+            pass
     return block
 
 

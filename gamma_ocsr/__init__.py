@@ -1,4 +1,4 @@
-"""GammaOCSR — Production Inference Package for ODAN-OCSR Gamma."""
+"""GammaOCSR — Production Inference Package for ODAN-OCSR Gamma & Delta (`DeltaOCSR`)."""
 from __future__ import annotations
 
 from .abbreviations import clean_label, resolve_abbreviation_to_star
@@ -16,17 +16,19 @@ from .beta_esmiles import (
     select_order_prefix,
 )
 from .chem_plausibility import AdaptedOSPrior, PlausibilityReport, evaluate_plausibility
+from .eta_esmiles import expand_eta_tags_in_rw, fold_eta_to_esmiles, make_gamma_v2_tokenizer
 from .graph import cxsmiles_to_smiles_and_molfile, extract_graph_from_esmiles
-from .metal_canon_v4 import canon_v3, canonical_equiv_key, drawn_smiles_v4, repair_v4
+from .metal_canon_v4 import canon_v3, canonical_equiv_key, drawn_smiles_v4, is_n4_macrocycle_metal, repair_v4
 from .reranker import DEFAULT_RERANKER_CFG, RerankedPrediction, rerank_beams
 
-__version__ = "1.1.0"
+__version__ = "2.2.0"
 
 __all__ = [
     "AdaptedOSPrior",
     "COUNT_DIM_BETA",
     "COUNT_NAMES_BETA",
     "DEFAULT_RERANKER_CFG",
+    "DeltaOCSR",
     "GammaOCSR",
     "GpuBatchItem",
     "OdanBetaTokenizer",
@@ -42,9 +44,13 @@ __all__ = [
     "cxsmiles_to_smiles_and_molfile",
     "drawn_smiles_v4",
     "evaluate_plausibility",
+    "expand_eta_tags_in_rw",
     "expand_odan_beta_esmiles",
     "extract_graph_from_esmiles",
+    "fold_eta_to_esmiles",
     "is_chemically_valid_cxsmiles",
+    "is_n4_macrocycle_metal",
+    "make_gamma_v2_tokenizer",
     "normalize_markush_label",
     "pure_chem_head_score",
     "repair_v4",
@@ -55,7 +61,7 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    if name in ("GammaOCSR", "GpuBatchItem", "PreprocessedCrop"):
+    if name in ("DeltaOCSR", "GammaOCSR", "GpuBatchItem", "PreprocessedCrop"):
         from . import interface
         return getattr(interface, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

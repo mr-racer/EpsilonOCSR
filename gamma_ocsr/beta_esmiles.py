@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections import Counter
 import math
 import re
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 import zlib
 
 from rdkit import Chem, RDLogger
@@ -262,9 +262,13 @@ SUPERSUB_TRANS = str.maketrans(
 )
 
 EXT_TAG_RE = re.compile(r"<(?P<tag>a|c|d|r|h)>(?P<idx>[0-9,]+):(?P<lab>.*?)</(?P=tag)>")
+SG_TAG_RE = re.compile(r"\|Sg:(?P<body>[^|]+)\|")
 BRACKET_IDX_RE = re.compile(r"^([A-Za-z]+)\[([0-9']+)\]([']*)$")
 CARET_IDX_RE = re.compile(r"^([A-Za-z]+)[\^_]([0-9]+)([']*)$")
 
+GENERIC_METAL_CENTER_RE = re.compile(
+    r"^(?:M|M\d+|M'+|M\*+|M\d+'+|Ln|An|TM)$"
+)
 GENERIC_METAL_LIGAND_RE = re.compile(
     r"^(?:M|M\d+|M'+|M\*+|M\d+'+|Ln|An|L|L\d+|L'+|L\*+|L\d+'+|TM|NHC|NHO)$"
 )
@@ -364,6 +368,55 @@ def _parse_cxsmiles_parts(cx_smi: str) -> Tuple[str, List[str], Dict[int, List[i
     return core.strip(), atom_labels, m_map
 
 
+def _parse_sg_entry(body: str) -> Optional[Tuple[str, List[int], str, str]]:
+    """Parse one `type:atom_csv:label[:conn...]` Sgroup body into `(sg_type, atom_idxs, label, conn)`."""
+    parts = body.split(":")
+    if len(parts) < 3:
+        return None
+    sg_type = parts[0].strip() or "n"
+    atom_idxs = [int(x) for x in parts[1].split(",") if x.strip().isdigit()]
+    if not atom_idxs:
+        return None
+    sg_label = parts[2].strip().translate(SUPERSUB_TRANS)
+    sg_conn = parts[3].strip() if len(parts) >= 4 else ""
+    return sg_type, atom_idxs, sg_label, sg_conn
+
+
+def _parse_cxsmiles_sgs(cx_smi: str) -> List[Tuple[str, List[int], str, str]]:
+    """Parse all CXSMILES `Sg:type:atoms:label:conn` polymer/repeat Sgroup blocks from `cx_smi`."""
+    s = (cx_smi or "").strip()
+    if " |" not in s:
+        return []
+    _, rest = s.split(" |", 1)
+    ext = rest.rsplit("|", 1)[0]
+    dollar_m = re.search(r"\$([^$]*)\$", ext)
+    ext_no_dollar = (ext[: dollar_m.start()] + ext[dollar_m.end() :]) if dollar_m else ext
+    out: List[Tuple[str, List[int], str, str]] = []
+    # Split on `,` preceding a known CXSMILES section header (`Sg:`, `m:`, `c:`, `r:`, `C:`, `H:`, `lp:`, `rb:`, `s:`, `wD:`, `wU:`, `f:`, `^`, `$`)
+    segs = re.split(r",(?=(?:Sg:|m:|c:|r:|C:|H:|lp:|rb:|s:|wD:|wU:|f:|\^|\$))", ext_no_dollar)
+    for seg in segs:
+        seg = seg.strip()
+        if seg.startswith("Sg:"):
+            parsed = _parse_sg_entry(seg[3:])
+            if parsed is not None:
+                out.append(parsed)
+    return out
+
+
+def _parse_esmiles_sgs(ext: str) -> List[Tuple[str, List[int], str, str]]:
+    """Parse all `|Sg:type:atoms:label[:conn]|` blocks in ODAN E-SMILES extension string."""
+    if not ext or "|Sg:" not in ext:
+        return []
+    out: List[Tuple[str, List[int], str, str]] = []
+    for m in SG_TAG_RE.finditer(ext):
+        body = m.group("body")
+        for sub in re.split(r",Sg:", body):
+            parsed = _parse_sg_entry(sub)
+            if parsed is not None:
+                out.append(parsed)
+    return out
+
+
 def _protect_dummy_stereo_smiles(smi: str) -> Tuple[str, Set[int]]:
     """Assign temporary unique isotopes `[901*]`, `[902*]`, ... to unlabeled `*`/`[*]` so RDKit doesn't drop `@`/`/`/`\\` on `C[C@H](R1)R2`."""
     if "*" not in smi or not any(ch in smi for ch in "@/\\"):
@@ -397,10 +450,14 @@ def _protect_dummy_stereo_smiles(smi: str) -> Tuple[str, Set[int]]:
     return "".join(out), temp_isos
 
 
-def _format_cxsmiles_with_m(mol: Chem.Mol, m_records: List[Tuple[int, List[int]]]) -> str:
-    """Emit canonical RDKit SMILES or CXSMILES preserving `atomLabel`, Markush chirality, and positional `m:` records."""
+def _format_cxsmiles_with_m(
+    mol: Chem.Mol,
+    m_records: List[Tuple[int, List[int]]],
+    sg_records: Optional[List[Tuple[str, List[int], str, str]]] = None,
+) -> str:
+    """Emit canonical RDKit SMILES or CXSMILES preserving `atomLabel`, Markush chirality, `m:` and `Sg:` records."""
     has_labels = any(a.HasProp("atomLabel") for a in mol.GetAtoms())
-    if not has_labels and not m_records:
+    if not has_labels and not m_records and not sg_records:
         return Chem.MolToSmiles(mol, isomericSmiles=True)
 
     # Tag every atom with its pre-canonical index, and give labeled `*` deterministic isotopes >= 1000
@@ -447,6 +504,17 @@ def _format_cxsmiles_with_m(mol: Chem.Mol, m_records: List[Tuple[int, List[int]]
         if remapped_m:
             ext_parts.append("m:" + ",".join(f"{st_o}:{'.'.join(str(x) for x in r_o)}" for st_o, r_o in remapped_m))
 
+    if sg_records:
+        remapped_sg = []
+        for sg_type, sg_pres, sg_lbl, sg_conn in sg_records:
+            ats_o = sorted({pre_to_out[ap] for ap in sg_pres if ap in pre_to_out})
+            if ats_o:
+                remapped_sg.append((sg_type, ats_o, sg_lbl, sg_conn))
+        remapped_sg.sort(key=lambda x: (tuple(x[1]), x[0], x[2], x[3]))
+        for sg_type, ats_o, sg_lbl, sg_conn in remapped_sg:
+            a_csv = ",".join(str(x) for x in ats_o)
+            ext_parts.append(f"Sg:{sg_type}:{a_csv}:{sg_lbl}:{sg_conn}" if sg_conn else f"Sg:{sg_type}:{a_csv}:{sg_lbl}")
+
     if not ext_parts:
         return base_iso
     return f"{base_iso} |{','.join(ext_parts)}|"
@@ -466,7 +534,8 @@ def expand_odan_beta_esmiles(esmi: str) -> Optional[str]:
         (m.group("tag"), m.group("idx").strip(), m.group("lab").strip())
         for m in EXT_TAG_RE.finditer(ext or "")
     ]
-    if not sep or not parsed_tags:
+    parsed_sgs = _parse_esmiles_sgs(ext or "")
+    if not sep or (not parsed_tags and not parsed_sgs):
         mol = Chem.MolFromSmiles(base_smi)
         return Chem.MolToSmiles(mol, isomericSmiles=True) if mol is not None else None
 
@@ -482,10 +551,14 @@ def expand_odan_beta_esmiles(esmi: str) -> Optional[str]:
         return None
 
     # Record deterministic SSSR rings & metal base indices on `mol` BEFORE expanding any `*` macros!
+    # Crucially uses the exact same `is_metal` predicate as `eta_esmiles.fold_eta_to_esmiles` so
+    # `SbF6-` / `Ge` / metalloid counterions never shift `<h>m_ord:...` indices!
+    from .metal_canon_v4 import is_metal as _is_metal_v4
+
     base_rings = ordered_sssr_rings(mol)
     metal_base_idxs = [
         i for i in range(mol.GetNumAtoms())
-        if mol.GetAtomWithIdx(i).GetAtomicNum() > 0 and mol.GetAtomWithIdx(i).GetSymbol() not in _NONMETAL_SYMS
+        if _is_metal_v4(mol.GetAtomWithIdx(i))
     ]
     rw = Chem.RWMol(mol)
     for i in range(rw.GetNumAtoms()):
@@ -583,6 +656,7 @@ def expand_odan_beta_esmiles(esmi: str) -> Optional[str]:
             at.SetIsotope(fn_atom.GetIsotope())
             at.ClearProp("_star_ord")
 
+            orig_base_i = int(at.GetIntProp("_base_i")) if at.HasProp("_base_i") else -1
             f_map: Dict[int, int] = {fn0: cur_idx}
             for fa in fmol.GetAtoms():
                 fi = fa.GetIdx()
@@ -595,6 +669,8 @@ def expand_odan_beta_esmiles(esmi: str) -> Optional[str]:
                 na.SetNumExplicitHs(fa.GetNumExplicitHs())
                 na.SetNoImplicit(fa.GetNoImplicit())
                 na.SetIsotope(fa.GetIsotope())
+                if orig_base_i >= 0:
+                    na.SetIntProp("_sg_base_i", orig_base_i)
                 f_map[fi] = rw.AddAtom(na)
             for fb in fmol.GetBonds():
                 u_f, v_f = fb.GetBeginAtomIdx(), fb.GetEndAtomIdx()
@@ -602,11 +678,16 @@ def expand_odan_beta_esmiles(esmi: str) -> Optional[str]:
                     rw.AddBond(f_map[u_f], f_map[v_f], fb.GetBondType())
                     rw.GetBondBetweenAtoms(f_map[u_f], f_map[v_f]).SetIsAromatic(fb.GetIsAromatic())
         elif n_att == 2:
+            orig_base_i = int(at.GetIntProp("_base_i")) if at.HasProp("_base_i") else -1
             fs0, fs1 = f_stars[0], f_stars[1]
             fn0 = fmol.GetAtomWithIdx(fs0).GetNeighbors()[0].GetIdx()
             fn1 = fmol.GetAtomWithIdx(fs1).GetNeighbors()[0].GetIdx()
             offset = rw.GetNumAtoms()
             comb = Chem.RWMol(Chem.CombineMols(rw, fmol))
+            if orig_base_i >= 0:
+                for fi in range(fmol.GetNumAtoms()):
+                    if fi not in (fs0, fs1):
+                        comb.GetAtomWithIdx(offset + fi).SetIntProp("_sg_base_i", orig_base_i)
             comb.AddBond(nbrs[0][0], offset + fn0, Chem.BondType.SINGLE)
             comb.AddBond(nbrs[1][0], offset + fn1, Chem.BondType.SINGLE)
             for rm_i in sorted([cur_idx, offset + fs0, offset + fs1], reverse=True):
@@ -631,13 +712,37 @@ def expand_odan_beta_esmiles(esmi: str) -> Optional[str]:
 
     # Apply `<r>ring_ord_csv:Label</r>` positional ring substituents -> virtual `*` + CXSMILES `m:`!
     base_to_cur: Dict[int, int] = {}
+    base_to_sg_atoms: Dict[int, List[int]] = {}
     for a in rw.GetAtoms():
+        ai = a.GetIdx()
         if a.HasProp("_base_i"):
-            base_to_cur[int(a.GetIntProp("_base_i"))] = a.GetIdx()
+            bi = int(a.GetIntProp("_base_i"))
+            base_to_cur[bi] = ai
+            base_to_sg_atoms.setdefault(bi, []).append(ai)
+        if a.HasProp("_sg_base_i"):
+            sbi = int(a.GetIntProp("_sg_base_i"))
+            base_to_sg_atoms.setdefault(sbi, []).append(ai)
 
     if eta_tags:
         from .eta_esmiles import expand_eta_tags_in_rw
         expand_eta_tags_in_rw(rw, eta_tags, base_rings, base_to_cur, metal_base_idxs)
+
+    # Tag polymer/SRU `|Sg:...|` memberships on atoms before `RemoveHs` so indices survive sanitization!
+    sg_meta_by_vid: Dict[int, Tuple[str, str, str]] = {}
+    next_sg_vid = 1
+    for sg_type, sg_base_ats, sg_lbl, sg_conn in parsed_sgs:
+        mapped_sg: List[int] = []
+        for bi in sg_base_ats:
+            mapped_sg.extend(base_to_sg_atoms.get(bi, []))
+        mapped_sg = sorted(set(mapped_sg))
+        if not mapped_sg:
+            continue
+        sg_meta_by_vid[next_sg_vid] = (sg_type, sg_lbl, sg_conn)
+        for sai in mapped_sg:
+            sa_obj = rw.GetAtomWithIdx(sai)
+            prev_sg = sa_obj.GetProp("_sg_vids") if sa_obj.HasProp("_sg_vids") else ""
+            sa_obj.SetProp("_sg_vids", f"{prev_sg},{next_sg_vid}" if prev_sg else str(next_sg_vid))
+        next_sg_vid += 1
 
     m_records_by_vid: List[Tuple[int, List[int]]] = []
     next_m_vid = 1
@@ -671,6 +776,7 @@ def expand_odan_beta_esmiles(esmi: str) -> Optional[str]:
         m_records: List[Tuple[int, List[int]]] = []
         vid_to_star: Dict[int, int] = {}
         vid_to_ring_ats: Dict[int, List[int]] = {}
+        vid_to_sg_ats: Dict[int, List[int]] = {}
         for ai in range(rw_clean.GetNumAtoms()):
             at = rw_clean.GetAtomWithIdx(ai)
             if at.HasProp("_m_vid"):
@@ -681,48 +787,92 @@ def expand_odan_beta_esmiles(esmi: str) -> Optional[str]:
                     if vs.isdigit():
                         vid_to_ring_ats.setdefault(int(vs), []).append(ai)
                 at.ClearProp("_m_vids")
+            if at.HasProp("_sg_vids"):
+                for svs in at.GetProp("_sg_vids").split(","):
+                    if svs.isdigit():
+                        vid_to_sg_ats.setdefault(int(svs), []).append(ai)
+                at.ClearProp("_sg_vids")
             if at.HasProp("_base_i"):
                 at.ClearProp("_base_i")
+            if at.HasProp("_sg_base_i"):
+                at.ClearProp("_sg_base_i")
         for vid, st_ai in sorted(vid_to_star.items()):
             if vid in vid_to_ring_ats:
                 m_records.append((st_ai, sorted(vid_to_ring_ats[vid])))
-        return _format_cxsmiles_with_m(rw_clean, m_records)
+        sg_records: List[Tuple[str, List[int], str, str]] = []
+        for sg_vid, (sg_type, sg_lbl, sg_conn) in sorted(sg_meta_by_vid.items()):
+            if sg_vid in vid_to_sg_ats:
+                sg_records.append((sg_type, sorted(vid_to_sg_ats[sg_vid]), sg_lbl, sg_conn))
+        return _format_cxsmiles_with_m(rw_clean, m_records, sg_records=sg_records)
     except Exception:
         return None
 
 
-def cxsmiles_to_odan_beta_esmiles(cx_smi: str, prefer_spatial: bool = False, coords_norm: Optional[List[Tuple[float, float]]] = None) -> Optional[str]:
-    """Convert any RDKit SMILES or Markush CXSMILES (`|$R1;...$,m:0:1.2.3|`) into lossless ODAN Beta E-SMILES."""
-    core, atom_labels, m_map = _parse_cxsmiles_parts(cx_smi)
-    if not core:
-        return None
+def should_route_to_canon(esmi_or_cx: str) -> bool:
+    """Return True iff `select_order_prefix` (`auto_route`) routes this molecule to `<ord:canon>`."""
+    c16, p98 = compute_chem_graph_targets(esmi_or_cx)
+    return select_order_prefix(c16, p98) == PREFIX_CANON
 
-    # Pure concrete molecule without `*` or CXSMILES extensions
-    if "*" not in core and not any(atom_labels) and not m_map:
-        m0 = Chem.MolFromSmiles(core)
-        if m0 is None:
+
+def cxsmiles_to_odan_beta_esmiles_with_coords(
+    cx_or_mol: Union[str, Chem.Mol],
+    coords_norm: Optional[Sequence[Optional[Tuple[float, float]]]] = None,
+    prefer_spatial: Optional[bool] = None,
+    atom_labels_override: Optional[Sequence[str]] = None,
+    sg_list_override: Optional[Sequence[Tuple[str, Sequence[int], str, str]]] = None,
+) -> Optional[Tuple[str, Optional[List[Optional[Tuple[float, float]]]]]]:
+    """Convert RDKit CXSMILES or `Chem.Mol` into `(E-SMILES 2.0, aligned_coords)` with guaranteed route & XY parity.
+
+    Key invariants:
+    1. When `cx_or_mol` is a `Chem.Mol`, original atom indexing `0..N-1` is preserved so `coords_norm[i]`
+       always maps to atom `i` (never silently permuted by an intermediate `Chem.MolToSmiles`).
+    2. When `prefer_spatial is None` (auto-route parity mode), chooses `<ord:spatial>` vs `<ord:canon>`
+       via the EXACT same `select_order_prefix(*compute_chem_graph_targets(...))` rule used at inference!
+    3. Whenever `coords_norm` is supplied and matches `mol` (or `core_mol`), returns `aligned_coords` in
+       EXACT emitted SMILES atom order (`0..N_emit-1`) for BOTH `<ord:spatial>` and `<ord:canon>`!
+    """
+    m_map: Dict[int, List[int]] = {}
+    sg_list: List[Tuple[str, List[int], str, str]] = []
+    if isinstance(cx_or_mol, Chem.Mol):
+        mol = Chem.Mol(cx_or_mol)
+        if atom_labels_override is not None:
+            atom_labels = [str(x or "") for x in atom_labels_override]
+        else:
+            atom_labels = [
+                (a.GetProp("atomLabel") if a.HasProp("atomLabel") else "")
+                for a in mol.GetAtoms()
+            ]
+    else:
+        core, atom_labels, m_map = _parse_cxsmiles_parts(str(cx_or_mol or ""))
+        sg_list = _parse_cxsmiles_sgs(str(cx_or_mol or ""))
+        if not core:
             return None
-        has_metal = any(a.GetAtomicNum() > 0 and a.GetSymbol() not in _NONMETAL_SYMS for a in m0.GetAtoms())
-        if has_metal and not prefer_spatial:
-            return fold_metallo_a_tags(Chem.MolToSmiles(m0, isomericSmiles=True))
-        iso = Chem.MolToSmiles(m0, isomericSmiles=True)
-        return f"{PREFIX_CANON}{iso}<sep>"
+        if atom_labels_override is not None:
+            atom_labels = [str(x or "") for x in atom_labels_override]
+        params = Chem.SmilesParserParams()
+        params.removeHs = False
+        params.sanitize = True
+        mol = Chem.MolFromSmiles(core, params)
+        if mol is None:
+            return None
 
-    params = Chem.SmilesParserParams()
-    params.removeHs = False
-    params.sanitize = True
-    mol = Chem.MolFromSmiles(core, params)
-    if mol is None:
-        return None
+    if sg_list_override is not None:
+        sg_list = [(str(t), [int(x) for x in ats], str(lb), str(cn)) for t, ats, lb, cn in sg_list_override]
 
-    # Identify virtual disconnected `*` atoms belonging to `m:` positional ring attachments vs vertex `*` atoms!
     m_star_set: Set[int] = {
-        st_i for st_i in m_map if 0 <= st_i < mol.GetNumAtoms() and mol.GetAtomWithIdx(st_i).GetAtomicNum() == 0 and mol.GetAtomWithIdx(st_i).GetDegree() == 0
+        st_i
+        for st_i in m_map
+        if 0 <= st_i < mol.GetNumAtoms()
+        and mol.GetAtomWithIdx(st_i).GetAtomicNum() == 0
+        and mol.GetAtomWithIdx(st_i).GetDegree() == 0
     }
 
     rw = Chem.RWMol()
     old_to_new: Dict[int, int] = {}
-    vertex_star_labels: Dict[int, Tuple[str, str]] = {}  # new_idx -> (tag_kind, norm_label)
+    vertex_star_labels: Dict[int, Tuple[str, str]] = {}
+    has_src_conf = mol.GetNumConformers() > 0
+    src_conf = mol.GetConformer() if has_src_conf else None
+    conf_2d: List[Tuple[float, float]] = []
 
     for oi in range(mol.GetNumAtoms()):
         if oi in m_star_set:
@@ -738,11 +888,15 @@ def cxsmiles_to_odan_beta_esmiles(cx_smi: str, prefer_spatial: bool = False, coo
         ni = rw.AddAtom(na)
         na_ref = rw.GetAtomWithIdx(ni)
         na_ref.SetIntProp("_orig_i", oi)
+        na_ref.SetIntProp("_new_i", ni)
         old_to_new[oi] = ni
+        if src_conf is not None:
+            p3 = src_conf.GetAtomPosition(oi)
+            conf_2d.append((float(p3.x), float(-p3.y)))  # flip Y so top-of-image = smaller y
 
         raw_lbl = atom_labels[oi].strip() if oi < len(atom_labels) else ""
         if src.GetAtomicNum() == 0:
-            if raw_lbl.startswith("c:") or raw_lbl.startswith("c") and len(raw_lbl) > 1 and raw_lbl[1:].isupper():
+            if raw_lbl.startswith("c:") or (raw_lbl.startswith("c") and len(raw_lbl) > 1 and raw_lbl[1:].isupper()):
                 clean_c = raw_lbl[2:] if raw_lbl.startswith("c:") else raw_lbl[1:]
                 vertex_star_labels[ni] = ("c", normalize_markush_label(clean_c))
             elif not raw_lbl or raw_lbl in ("_AP", "<dum>", "*"):
@@ -764,61 +918,142 @@ def cxsmiles_to_odan_beta_esmiles(cx_smi: str, prefer_spatial: bool = False, coo
     except Exception:
         return None
 
-    if prefer_spatial and coords_norm is not None and len(coords_norm) == core_mol.GetNumAtoms():
-        order = sorted(
-            range(core_mol.GetNumAtoms()),
-            key=lambda i: (int(min(0.999, max(0.0, coords_norm[i][1])) * 16), coords_norm[i][0], i),
-        )
-        renum = Chem.RenumberAtoms(core_mol, order)
-        smi_out = Chem.MolToSmiles(renum, canonical=False, rootedAtAtom=0, isomericSmiles=True)
-        out_ord = list(renum.GetPropsAsDict(includePrivate=True, includeComputed=True)["_smilesAtomOutputOrder"])
-        emit_atoms = [renum.GetAtomWithIdx(ai) for ai in out_ord]
-        pref = PREFIX_SPATIAL
-    else:
-        smi_out = Chem.MolToSmiles(core_mol, isomericSmiles=True)
-        out_ord = list(core_mol.GetPropsAsDict(includePrivate=True, includeComputed=True)["_smilesAtomOutputOrder"])
-        emit_atoms = [core_mol.GetAtomWithIdx(ai) for ai in out_ord]
-        pref = PREFIX_CANON
+    n_core = core_mol.GetNumAtoms()
+    core_coords: Optional[List[Optional[Tuple[float, float]]]] = None
+    if coords_norm is not None:
+        if len(coords_norm) == mol.GetNumAtoms():
+            core_coords = [None] * n_core
+            for oi, ni in old_to_new.items():
+                pt = coords_norm[oi]
+                core_coords[ni] = (float(pt[0]), float(pt[1])) if pt is not None else None
+        elif len(coords_norm) == n_core:
+            core_coords = [
+                (float(pt[0]), float(pt[1])) if pt is not None else None for pt in coords_norm
+            ]
 
-    # Map original atom index -> emitted SMILES atom index (0..N_emit-1)
-    orig_to_emit: Dict[int, int] = {}
-    ext_tags: List[str] = []
-    s_ord = 0
-    for emit_pos, at in enumerate(emit_atoms):
-        oi = int(at.GetIntProp("_orig_i"))
-        orig_to_emit[oi] = emit_pos
-        ni = old_to_new[oi]
-        if at.GetAtomicNum() == 0:
-            tk, lb = vertex_star_labels.get(ni, ("d", "<dum>"))
-            ext_tags.append(f"<{tk}>{s_ord}:{lb}</{tk}>")
-            s_ord += 1
+    def _serialize(use_spatial_flag: bool) -> Optional[Tuple[str, Optional[List[Optional[Tuple[float, float]]]]]]:
+        if use_spatial_flag:
+            sort_pts: Optional[List[Tuple[float, float]]] = None
+            if core_coords is not None:
+                sort_pts = [(pt[0], pt[1]) if pt is not None else (0.5, 0.5) for pt in core_coords]
+            elif len(conf_2d) == n_core and n_core > 0:
+                xs = [p[0] for p in conf_2d]
+                ys = [p[1] for p in conf_2d]
+                dx = max(1e-6, max(xs) - min(xs))
+                dy = max(1e-6, max(ys) - min(ys))
+                sort_pts = [((p[0] - min(xs)) / dx, (p[1] - min(ys)) / dy) for p in conf_2d]
 
-    # Map `m:` ring attachments onto `ordered_sssr_rings` of the emitted SMILES!
-    if m_star_set:
-        emitted_mol = Chem.MolFromSmiles(smi_out)
-        if emitted_mol is None:
-            return None
-        emit_rings = ordered_sssr_rings(emitted_mol)
-        ring_sets = [set(r) for r in emit_rings]
-        r_entries: List[Tuple[Tuple[int, ...], str]] = []
-        for st_oi in sorted(m_star_set):
-            raw_rl = atom_labels[st_oi].strip() if st_oi < len(atom_labels) else "R"
-            norm_rl = normalize_markush_label(raw_rl or "R")
-            tgt_emit_set = {orig_to_emit[x] for x in m_map[st_oi] if x in orig_to_emit}
-            # Match exact ring(s) whose union equals `tgt_emit_set`, or best-overlapping ring(s)
-            matched_r_idxs = [ri for ri, rset in enumerate(ring_sets) if rset.issubset(tgt_emit_set)]
-            if not matched_r_idxs and ring_sets and tgt_emit_set:
-                best_ri = max(range(len(ring_sets)), key=lambda ri: len(ring_sets[ri] & tgt_emit_set))
-                if len(ring_sets[best_ri] & tgt_emit_set) > 0:
-                    matched_r_idxs = [best_ri]
-            if not matched_r_idxs:
+            if sort_pts is not None:
+                order = sorted(
+                    range(n_core),
+                    key=lambda i: (int(min(0.999, max(0.0, sort_pts[i][1])) * 16), sort_pts[i][0], i),
+                )
+                renum = Chem.RenumberAtoms(core_mol, order)
+                smi_out = Chem.MolToSmiles(renum, canonical=False, rootedAtAtom=0, isomericSmiles=True)
+                out_ord = list(renum.GetPropsAsDict(includePrivate=True, includeComputed=True)["_smilesAtomOutputOrder"])
+                emit_atoms = [renum.GetAtomWithIdx(ai) for ai in out_ord]
+            else:
+                smi_out = Chem.MolToSmiles(core_mol, isomericSmiles=True)
+                out_ord = list(core_mol.GetPropsAsDict(includePrivate=True, includeComputed=True)["_smilesAtomOutputOrder"])
+                emit_atoms = [core_mol.GetAtomWithIdx(ai) for ai in out_ord]
+            pref = PREFIX_SPATIAL
+        else:
+            smi_out = Chem.MolToSmiles(core_mol, isomericSmiles=True)
+            out_ord = list(core_mol.GetPropsAsDict(includePrivate=True, includeComputed=True)["_smilesAtomOutputOrder"])
+            emit_atoms = [core_mol.GetAtomWithIdx(ai) for ai in out_ord]
+            pref = PREFIX_CANON
+
+        orig_to_emit: Dict[int, int] = {}
+        ext_tags: List[str] = []
+        aligned_c: Optional[List[Optional[Tuple[float, float]]]] = [] if core_coords is not None else None
+        s_ord = 0
+        for emit_pos, at in enumerate(emit_atoms):
+            oi = int(at.GetIntProp("_orig_i"))
+            ni = int(at.GetIntProp("_new_i"))
+            orig_to_emit[oi] = emit_pos
+            if aligned_c is not None and core_coords is not None:
+                aligned_c.append(core_coords[ni])
+            if at.GetAtomicNum() == 0:
+                tk, lb = vertex_star_labels.get(ni, ("d", "<dum>"))
+                ext_tags.append(f"<{tk}>{s_ord}:{lb}</{tk}>")
+                s_ord += 1
+
+        if m_star_set:
+            emitted_mol = Chem.MolFromSmiles(smi_out)
+            if emitted_mol is None:
                 return None
-            r_entries.append((tuple(matched_r_idxs), norm_rl))
-        r_entries.sort(key=lambda x: (x[0], x[1]))
-        for r_tup, rl in r_entries:
-            ext_tags.append(f"<r>{','.join(str(x) for x in r_tup)}:{rl}</r>")
+            emit_rings = ordered_sssr_rings(emitted_mol)
+            ring_sets = [set(r) for r in emit_rings]
+            r_entries: List[Tuple[Tuple[int, ...], str]] = []
+            for st_oi in sorted(m_star_set):
+                raw_rl = atom_labels[st_oi].strip() if st_oi < len(atom_labels) else "R"
+                norm_rl = normalize_markush_label(raw_rl or "R")
+                tgt_emit_set = {orig_to_emit[x] for x in m_map[st_oi] if x in orig_to_emit}
+                matched_r_idxs = [ri for ri, rset in enumerate(ring_sets) if rset.issubset(tgt_emit_set)]
+                if not matched_r_idxs and ring_sets and tgt_emit_set:
+                    best_ri = max(range(len(ring_sets)), key=lambda ri: len(ring_sets[ri] & tgt_emit_set))
+                    if len(ring_sets[best_ri] & tgt_emit_set) > 0:
+                        matched_r_idxs = [best_ri]
+                if not matched_r_idxs:
+                    return None
+                r_entries.append((tuple(matched_r_idxs), norm_rl))
+            r_entries.sort(key=lambda x: (x[0], x[1]))
+            for r_tup, rl in r_entries:
+                ext_tags.append(f"<r>{','.join(str(x) for x in r_tup)}:{rl}</r>")
 
-    return f"{pref}{smi_out}<sep>{''.join(ext_tags)}"
+        if sg_list:
+            sg_entries: List[Tuple[Tuple[int, ...], str, str, str]] = []
+            for sg_type, sg_atoms, sg_lbl, sg_conn in sg_list:
+                mapped_emit = sorted({orig_to_emit[x] for x in sg_atoms if x in orig_to_emit})
+                if mapped_emit:
+                    sg_entries.append((tuple(mapped_emit), sg_type, sg_lbl, sg_conn))
+            sg_entries.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+            for ats_tup, sg_type, sg_lbl, sg_conn in sg_entries:
+                a_csv = ",".join(str(x) for x in ats_tup)
+                if sg_conn:
+                    ext_tags.append(f"|Sg:{sg_type}:{a_csv}:{sg_lbl}:{sg_conn}|")
+                else:
+                    ext_tags.append(f"|Sg:{sg_type}:{a_csv}:{sg_lbl}|")
+
+        return f"{pref}{smi_out}<sep>{''.join(ext_tags)}", aligned_c
+
+    if prefer_spatial is not None:
+        return _serialize(bool(prefer_spatial))
+
+    probe = _serialize(False)
+    if probe is None:
+        return None
+    probe_esmi, _ = probe
+    if should_route_to_canon(probe_esmi):
+        return probe
+    return _serialize(True)
+
+
+def cxsmiles_to_odan_beta_esmiles(cx_smi: str, prefer_spatial: bool = False, coords_norm: Optional[List[Tuple[float, float]]] = None) -> Optional[str]:
+    """Convert any RDKit SMILES or Markush/Polymer CXSMILES (`|$R1;...$,m:0:1.2.3,Sg:n:...|`) into lossless ODAN Beta E-SMILES."""
+    core, atom_labels, m_map = _parse_cxsmiles_parts(cx_smi)
+    sg_list = _parse_cxsmiles_sgs(cx_smi)
+    if not core:
+        return None
+
+    # Pure concrete molecule without `*` or CXSMILES extensions
+    if "*" not in core and not any(atom_labels) and not m_map and not sg_list:
+        m0 = Chem.MolFromSmiles(core)
+        if m0 is None:
+            return None
+        has_metal = any(a.GetAtomicNum() > 0 and a.GetSymbol() not in _NONMETAL_SYMS for a in m0.GetAtoms())
+        if has_metal and not prefer_spatial:
+            return fold_metallo_a_tags(Chem.MolToSmiles(m0, isomericSmiles=True))
+        if not prefer_spatial:
+            iso = Chem.MolToSmiles(m0, isomericSmiles=True)
+            return f"{PREFIX_CANON}{iso}<sep>"
+
+    res = cxsmiles_to_odan_beta_esmiles_with_coords(
+        cx_smi,
+        coords_norm=coords_norm,
+        prefer_spatial=prefer_spatial,
+    )
+    return res[0] if res is not None else None
 
 
 def compute_chem_graph_targets(esmi_or_cxsmiles: str) -> Tuple[List[float], List[float]]:
@@ -832,6 +1067,7 @@ def compute_chem_graph_targets(esmi_or_cxsmiles: str) -> Tuple[List[float], List
         return [0.0] * COUNT_DIM_BETA, [0.0] * PRESENCE_DIM
 
     core, atom_labels, m_map = _parse_cxsmiles_parts(cx)
+    sg_list = _parse_cxsmiles_sgs(cx)
     mol = Chem.MolFromSmiles(core)
     if mol is None:
         return [0.0] * COUNT_DIM_BETA, [0.0] * PRESENCE_DIM
@@ -839,6 +1075,8 @@ def compute_chem_graph_targets(esmi_or_cxsmiles: str) -> Tuple[List[float], List
     Chem.GetSymmSSSR(mol)
     raw_counts = [0] * COUNT_DIM_BETA
     presence = [0.0] * PRESENCE_DIM
+    if sg_list:
+        presence[IDX_GENERIC_R] = 1.0
 
     m_virtual_stars = {
         st_i for st_i in m_map if 0 <= st_i < mol.GetNumAtoms() and mol.GetAtomWithIdx(st_i).GetAtomicNum() == 0 and mol.GetAtomWithIdx(st_i).GetDegree() == 0
@@ -913,6 +1151,7 @@ def canonical_markush_signature(esmi_or_cxsmiles: str, keep_stereo: bool = True)
     if not cx:
         return None
     core, labels, m_map = _parse_cxsmiles_parts(cx)
+    sg_list = _parse_cxsmiles_sgs(cx)
     params = Chem.SmilesParserParams()
     params.removeHs = False
     params.sanitize = True
@@ -986,6 +1225,19 @@ def canonical_markush_signature(esmi_or_cxsmiles: str, keep_stereo: bool = True)
         hi = clean.AddAtom(hub)
         for r_ci in ring_c:
             clean.AddBond(hi, r_ci, Chem.BondType.DATIVE)
+
+    for sg_type, sg_atoms, sg_lbl, sg_conn in sg_list:
+        sg_c = sorted({oi_to_c[x] for x in sg_atoms if x in oi_to_c})
+        if not sg_c:
+            continue
+        hub = Chem.Atom(0)
+        sg_key = f"Sg:{sg_type}:{sg_lbl}:{sg_conn}"
+        s_iso = 64000 + (zlib.crc32(sg_key.encode("utf-8")) % 12000)
+        hub.SetIsotope(s_iso)
+        label_legend[s_iso] = sg_key
+        hi = clean.AddAtom(hub)
+        for s_ci in sg_c:
+            clean.AddBond(hi, s_ci, Chem.BondType.DATIVE)
 
     try:
         clean.UpdatePropertyCache(strict=False)
@@ -1102,7 +1354,7 @@ def compute_ring_r_xy_distance(
     mol = Chem.MolFromSmiles(base_smi)
     if mol is None:
         return 0.0
-    rings = [list(r) for r in mol.GetRingInfo().AtomRings()]
+    rings = [list(r) for r in ordered_sssr_rings(mol)]
     if not rings:
         return 0.0
 
@@ -1179,6 +1431,24 @@ def pure_chem_head_score(
     pen = 0.0
     veto = False
 
+    # Detect generic metal center (`M/Ln/TM`, NOT ligand `L/NHC`) to prevent `M + Mn` chimera scoring traps
+    cx_expanded = (
+        expand_odan_beta_esmiles(cand_cx)
+        if ("<sep>" in cand_cx or cand_cx.startswith("<ord:"))
+        else cand_cx
+    ) or cand_cx
+    _, atom_labels_c, _ = _parse_cxsmiles_parts(cx_expanded)
+    cand_has_gen_m_center = any(
+        GENERIC_METAL_CENTER_RE.match(normalize_markush_label(lb))
+        for lb in atom_labels_c
+        if lb
+    )
+    cand_metal_n = max(0.0, math.expm1(float(c16_s[12])))
+    pred_metal_n = max(0.0, math.expm1(float(head_c16[12])))
+    pred_star_n = max(0.0, math.expm1(float(head_c16[13])))
+    p_gen_m = float(head_p98_prob[IDX_GENERIC_M]) if len(head_p98_prob) > IDX_GENERIC_M else 0.0
+    pure_generic_m_exempt = cand_has_gen_m_center and cand_metal_n < 0.5 and p_gen_m >= 0.70 and pred_metal_n < 1.25
+
     # 1. Poisson-scaled discrepancy `|pred - smi| / sqrt(1 + max(pred, smi))` across all 16 channels
     #    (downweighting C=1 by `w_carbon` so noisy carbon counts on 60-atom complexes never drown exact heteroatoms!)
     for sl in range(COUNT_DIM_BETA):
@@ -1186,10 +1456,17 @@ def pure_chem_head_score(
         smi_n = max(0.0, math.expm1(float(c16_s[sl])))
         diff = abs(pred_n - smi_n)
         std = math.sqrt(1.0 + max(pred_n, smi_n))
-        ch_w = w_carbon if sl == 1 else 1.0
+        ch_w = w_carbon if sl == 1 else (0.35 if (sl == 12 and pure_generic_m_exempt) else 1.0)
         pen += ch_w * (diff / std)
+        if sl == 12 and pure_generic_m_exempt:
+            continue
         if sl not in (1, 13, 14) and max(pred_n, smi_n) <= 8.0 and diff >= 0.80:
             veto = True
+
+    # Penalize bogus single-center `M + concrete_metal` chimera (e.g. `[Mn]` + `<a>:M</a>` when image has 1 center!)
+    if cand_has_gen_m_center and cand_metal_n >= 0.5 and (pred_metal_n + pred_star_n) < 1.65:
+        pen += 1.5
+        veto = True
 
     # 2. Universal 98-way Element + Generic R/M binary cross-entropy discrepancy (skipping H=0 and C=5)
     for z_idx in range(1, PRESENCE_DIM):
@@ -1202,8 +1479,10 @@ def pure_chem_head_score(
             if p_el <= 0.08:
                 veto = True
         elif (not has_el) and p_el > 0.5:
-            pen += -math.log(1.0 - p_el) * 0.35
-            if p_el >= 0.85:
+            # When image clearly displays generic metal `M` (`p_gen_m >= 0.70`), soften spurious concrete-metal FP
+            is_spurious_metal_fp = pure_generic_m_exempt and (z_idx in _METAL_PRESENCE_IDXS) and p_el < 0.90
+            pen += -math.log(1.0 - p_el) * (0.12 if is_spurious_metal_fp else 0.35)
+            if p_el >= 0.85 and not is_spurious_metal_fp:
                 veto = True
 
     # 3. Optional `IonChargeHead` (3-class [neg, neutral, pos]): soft penalty ONLY when visually confident (`max_p >= 0.85`)

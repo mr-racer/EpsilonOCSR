@@ -305,15 +305,18 @@ def build_grounded_target_from_molscribe(
     node_super_label: Dict[int, str] = {}
     node_attach_ports: Dict[int, List[int]] = {}  # probe atom indices that connect to external graph neighbors
 
+    ref_elems = {a.GetSymbol() for a in ref_mol.GetAtoms()}
     possible = True
     for g_i, (raw_sym, gx, gy) in enumerate(g_atoms):
         s_clean = clean_label(str(raw_sym))
         deg = len(g_adj[g_i])
         # Simple single-atom element or explicit H/chiral bracket like [C@H], [NH], [OH], [O-], [N+]
+        # Guard ambiguous abbreviation symbols (`Ts`=Tennessine, `Ac`=Actinium, `Pr`=Praseodymium, `Am`=Americium, etc.)
+        # by requiring the element to actually exist in `ref_mol` (except explicit `H`)!
         m_elem = re.fullmatch(r"([A-Z][a-z]?)(?:@+|H\d*|[+-]\d*)*", s_clean)
-        if _is_element_symbol(s_clean):
+        if _is_element_symbol(s_clean) and (s_clean == "H" or s_clean in ref_elems):
             el = s_clean
-        elif m_elem and _is_element_symbol(m_elem.group(1)) and s_clean not in ("Ac", "Pr", "Am", "Nb", "In", "At", "Ts", "Ms", "Ns"):
+        elif m_elem and _is_element_symbol(m_elem.group(1)) and (m_elem.group(1) == "H" or m_elem.group(1) in ref_elems) and s_clean not in ("Ac", "Pr", "Am", "Ts", "Ms", "Ns"):
             el = m_elem.group(1)
         else:
             el = ""

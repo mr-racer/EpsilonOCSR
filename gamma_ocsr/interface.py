@@ -30,6 +30,7 @@ from .beta_esmiles import (
 )
 from .beta_model import OdanBetaOCSRModel, _SharedDecodeGraphRunner
 from .chem_plausibility import AdaptedOSPrior, _default_prior
+from .eta_esmiles import make_gamma_v2_tokenizer
 from .fast_inference import ImageSource, _check_escalate_adaptive, open_image_source
 from .graph import cxsmiles_to_smiles_and_molfile, extract_graph_from_esmiles
 from .image_io import isotropic_pad_to_uint8, normalize_uint8_batch_gpu
@@ -156,7 +157,7 @@ def _prepare_chunk_with_geom(
 
 
 class GammaOCSR:
-    """Turnkey production OCSR engine for ODAN-OCSR Gamma checkpoints."""
+    """Turnkey production OCSR engine for ODAN-OCSR Gamma & Delta (`v1.1` / `v2.2`) checkpoints."""
 
     def __init__(
         self,
@@ -169,7 +170,7 @@ class GammaOCSR:
         grammar_fallback: bool = True,
         auto_route: bool = True,
         encoder_chunk_size: int = 16,
-        max_new_tokens: int = 360,
+        max_new_tokens: Optional[int] = None,
         length_penalty: float = 0.65,
         conf_thresh: float = 0.82,
         head_pen_thresh: float = 0.85,
@@ -200,7 +201,6 @@ class GammaOCSR:
         self.grammar_fallback = bool(grammar_fallback)
         self.auto_route = bool(auto_route)
         self.encoder_chunk_size = int(encoder_chunk_size)
-        self.max_new_tokens = int(max_new_tokens)
         self.length_penalty = float(length_penalty)
         self.conf_thresh = float(conf_thresh)
         self.head_pen_thresh = float(head_pen_thresh)
@@ -214,15 +214,25 @@ class GammaOCSR:
         ck = torch.load(str(model_path), map_location="cpu", weights_only=False)
         sd = ck.get("ema") or ck.get("model") or ck
         use_q = bool(ck.get("use_ion_charge_head", any("charge_patch" in k for k in sd)))
+        use_mg = bool(ck.get("use_mol_gate_head", any("mol_gate" in k for k in sd)))
+        lm_w = sd.get("lm_head.weight")
+        ckpt_vocab = int(ck.get("vocab_size", lm_w.shape[0] if lm_w is not None else 222))
 
-        self.tok = OdanBetaTokenizer()
+        self.tok = make_gamma_v2_tokenizer() if ckpt_vocab >= 224 else OdanBetaTokenizer()
+        if len(self.tok) != ckpt_vocab:
+            raise ValueError(f"Checkpoint vocab_size={ckpt_vocab} does not match tokenizer size {len(self.tok)}")
+        self.max_new_tokens = int(max_new_tokens) if max_new_tokens is not None else (512 if ckpt_vocab >= 224 else 360)
+        self.mol_gate_threshold = ck.get("mol_gate_threshold")
+
         self.model = OdanBetaOCSRModel(
             vocab_size=len(self.tok),
             d_model=384,
             n_layers=8,
             n_heads=8,
             ffn_dim=1024,
+            max_seq_len=max(576, self.max_new_tokens + 4),
             use_ion_charge_head=use_q,
+            use_mol_gate_head=use_mg,
         )
         self.model.load_state_dict(sd, strict=True)
         self.model.to(self.device)
@@ -872,3 +882,7 @@ class GammaOCSR:
         return self.predict_image(
             image_file, return_atoms_bonds=return_atoms_bonds, return_confidence=return_confidence
         )
+
+
+# Preferred public alias for ODAN-OCSR Delta (`512x640`, 224-token `<h>` + optional `mol_gate`).
+DeltaOCSR = GammaOCSR

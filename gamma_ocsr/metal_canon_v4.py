@@ -260,6 +260,116 @@ def is_all_dative_n4_macrocycle_metal(mol: Chem.Mol, metal_atom: Chem.Atom) -> b
     return n_idxs.issubset(seen)
 
 
+def is_n4_macrocycle_metal(mol: Chem.Mol, metal_atom: Chem.Atom) -> bool:
+    """True if `metal_atom` sits inside a closed N4 macrocycle (porphyrin, phthalocyanine, corrole,
+    chlorin, cyclam, cyclen) regardless of `2cov+2dat` vs `all-dative` formalism.
+
+    Strictly excludes separate bidentate ligands like `Ru(bpy)2` or open linear tetramines.
+    """
+    n_nbs = [
+        b.GetOtherAtom(metal_atom)
+        for b in metal_atom.GetBonds()
+        if b.GetBondType() in (BT.SINGLE, BT.DATIVE)
+        and b.GetOtherAtom(metal_atom).GetSymbol() == "N"
+        and b.GetOtherAtom(metal_atom).IsInRing()
+    ]
+    if len(n_nbs) < 4:
+        return False
+
+    m_set = {a.GetIdx() for a in mol.GetAtoms() if is_metal(a)}
+    n_idxs = {a.GetIdx() for a in n_nbs}
+
+    # Verify >=4 coordinated N atoms belong to the SAME connected ligand component after stripping metals
+    comp_map: Dict[int, Set[int]] = {}
+    for ni in n_idxs:
+        if any(ni in c for c in comp_map.values()):
+            continue
+        seen = set(m_set) | {ni}
+        stack = [ni]
+        hit = {ni}
+        while stack:
+            u = stack.pop()
+            for nb in mol.GetAtomWithIdx(u).GetNeighbors():
+                v = nb.GetIdx()
+                if v not in seen:
+                    seen.add(v)
+                    stack.append(v)
+                    if v in n_idxs:
+                        hit.add(v)
+        comp_map[ni] = hit
+
+    cand_group = next((g for g in comp_map.values() if len(g) >= 4), None)
+    if cand_group is None:
+        return False
+
+    # Build metal-stripped ligand graph to detect either (a) 4 pyrrole/isoindole 5-rings or (b) a >=12-membered N4 macrocycle
+    rw = Chem.RWMol(mol)
+    for b in list(mol.GetBonds()):
+        u, v = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
+        if u in m_set or v in m_set:
+            rw.RemoveBond(u, v)
+    lm = rw.GetMol()
+    try:
+        lm.UpdatePropertyCache(strict=False)
+        lrings = [set(r) for r in Chem.GetSymmSSSR(lm)]
+    except Exception:
+        return False
+    n_pyr = sum(1 for ni in cand_group if any(ni in r and len(r) == 5 for r in lrings))
+    if n_pyr >= 4:
+        return True
+    # Check macrocyclic ring (>=12 atoms in stripped ligand) containing >=4 coordinated N atoms (cyclam/cyclen/etc.)
+    if any(len(r) >= 12 and len(cand_group.intersection(r)) >= 4 for r in lrings):
+        return True
+    return False
+
+
+def _salvage_overvalent_metal_donors(raw: str) -> Optional[Chem.Mol]:
+    """Conservative pre-sanitization salvage for raw MolScribe/Molfile SMILES (`apply_molfile_fixes=True` only)
+    where neutral N/P/As/O/S/C donor-to-metal bonds were emitted as covalent SINGLE bonds causing an RDKit
+    explicit-valence error (e.g., `Ir(ppy)3` `[n]-[Ir]`, `Cu(bpy)` `[n]-[Cu]`, `Fe(py-imine)` `[N]=C-[Fe]`).
+    """
+    m0 = Chem.MolFromSmiles(raw, sanitize=False)
+    if m0 is None or not has_metal_atom(m0):
+        return None
+    rw = Chem.RWMol(m0)
+    try:
+        rw.UpdatePropertyCache(strict=False)
+    except Exception:
+        pass
+
+    edited_any = False
+    _MAX_NEUTRAL_VAL = {"N": 3.0, "P": 3.0, "As": 3.0, "O": 2.0, "S": 2.0, "C": 4.0}
+    for idx in range(rw.GetNumAtoms()):
+        a = rw.GetAtomWithIdx(idx)
+        sym = a.GetSymbol()
+        if sym not in _MAX_NEUTRAL_VAL or a.GetFormalCharge() != 0:
+            continue
+        m_single = [
+            b.GetOtherAtomIdx(idx)
+            for b in a.GetBonds()
+            if b.GetBondType() == BT.SINGLE and is_metal(b.GetOtherAtom(a))
+        ]
+        if not m_single:
+            continue
+        val = float(a.GetNumExplicitHs()) + sum(
+            1.5 if b.GetBondType() == BT.AROMATIC else b.GetBondTypeAsDouble()
+            for b in a.GetBonds()
+        )
+        if val > _MAX_NEUTRAL_VAL[sym] + 1e-6:
+            for mi in m_single:
+                rw.RemoveBond(idx, mi)
+                rw.AddBond(idx, mi, BT.DATIVE)
+                edited_any = True
+    if not edited_any:
+        return None
+    try:
+        mol = rw.GetMol()
+        Chem.SanitizeMol(mol)
+        return mol
+    except Exception:
+        return None
+
+
 def encode_labels(mol: Chem.Mol) -> Dict[int, str]:
     """Encode CXSMILES `*` `atomLabel` properties into temporary isotopes `LABEL_ISO + i`."""
     labs = sorted({
@@ -758,7 +868,13 @@ def repair_v4(
         # Preserve `m:` positional ring variation untouched (rare for metals; handled by beta_esmiles)
         return raw, "unchanged"
 
+    salvaged = False
     mol = Chem.MolFromSmiles(raw)
+    if mol is None and apply_molfile_fixes:
+        mol = _salvage_overvalent_metal_donors(raw)
+        if mol is not None:
+            salvaged = True
+            raw = Chem.MolToSmiles(mol, isomericSmiles=keep_stereo)
     if mol is None:
         return raw, "unscorable"
 
@@ -774,7 +890,7 @@ def repair_v4(
 
     back = encode_labels(mol)
     edited = Chem.RWMol(mol)
-    changed = False
+    changed = salvaged
     molfile_h_changed: Set[int] = set()
 
     # Precompute ring info & fragment charge context
@@ -1332,6 +1448,7 @@ def strict_bad_metallo_reasons_v4(
         reasons.append("fake_polyketone_carbonyl")
 
     frags = Chem.GetMolFrags(m, asMols=False)
+    net_q_all = sum(a.GetFormalCharge() for a in m.GetAtoms())
     for ma in metals:
         sym = ma.GetSymbol()
         qm = ma.GetFormalCharge()
@@ -1340,25 +1457,32 @@ def strict_bad_metallo_reasons_v4(
             for b in ma.GetBonds()
             if b.GetBondType() != BT.DATIVE and not is_metal(b.GetOtherAtom(ma))
         )
+        os_val = qm + cov
         if cov > 8.0 or len(ma.GetBonds()) > 14:
             reasons.append("impossible_metal_valence")
         if ma.GetDegree() == 0 and sym not in ALKALI_ALKALINE:
             reasons.append("unbonded_transition_metal")
         if qm <= -2 and sym in LATE_METALS_NO_NEG2:
-            reasons.append(f"negative_late_metal_{sym}{qm}")
+            # Allow genuine counterion-balanced anionic complexes like [PtCl6]2-.2K+ (os >= 2, net_q == 0)
+            is_balanced_dianion = (len(frags) > 1 and net_q_all == 0 and os_val >= 2.0 - 1e-6)
+            if not is_balanced_dianion:
+                reasons.append(f"negative_late_metal_{sym}{qm}")
         if qm >= 2 and cov >= 2 and sym in ("Zn", "Cd", "Hg", "Cu", "Ag"):
             reasons.append(f"double_counted_OS_{sym}")
-        # Single-metal d-electron sanity check (after Option A would apply; skip N4 macrocycles)
-        if len(metals) == 1 and sym in _TM_GROUP and not is_all_dative_n4_macrocycle_metal(m, ma):
-            os_val = qm + cov
+        # Single-metal d-electron sanity check (after Option A would apply; skip all N4 macrocycles incl. cyclam)
+        if len(metals) == 1 and sym in _TM_GROUP and not (
+            is_all_dative_n4_macrocycle_metal(m, ma) or is_n4_macrocycle_metal(m, ma)
+        ):
             d_val = _TM_GROUP[sym] - os_val
             # Allow d<0 only if there's an adjacent positive ammonium/zwitterion adduct (e.g. MTO*phenolate-NH+)
             has_zwit_pos = any(a.GetFormalCharge() > 0 and a.GetSymbol() == "N" for a in m.GetAtoms())
             if d_val < -1e-6 and not has_zwit_pos:
                 reasons.append(f"d_electron_lt0_{sym}")
             elif d_val > 10.0 + 1e-6 and len(frags) == 1:
-                # Skip single-metal neutral d11/d12 only when likely bracketless cation (e.g. [Cu(phen)]+)
-                if not (sym in ("Cu", "Ag", "Au") and qm == 0 and cov == 0 and ma.GetDegree() >= 2):
+                # Skip single-metal neutral-drawn bracketless Group 11/12 cations ([Cu(phen)]+, [Zn(bpy)2]2+, [Zn(O)(N)3]+)
+                is_bracketless_g11 = sym in ("Cu", "Ag", "Au") and qm == 0 and cov == 0 and ma.GetDegree() >= 2
+                is_bracketless_g12 = sym in ("Zn", "Cd", "Hg") and qm == 0 and cov <= 1.0 + 1e-6 and ma.GetDegree() >= 2
+                if not (is_bracketless_g11 or is_bracketless_g12):
                     reasons.append(f"d_electron_gt10_{sym}")
 
     return sorted(set(reasons))

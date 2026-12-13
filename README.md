@@ -1,10 +1,11 @@
-# GammaOCSR
+# GammaOCSR / Delta OCSR
 
-Standalone inference package for **ODAN-OCSR Gamma v1.1** — a compact (`~54M` parameters) vision-autoregressive OCSR model covering organic molecules, stereochemistry, organometallic coordination complexes (dative bonds, η-ligands, counterions), superatom abbreviations, and Markush structures.
+Standalone inference package for **ODAN-OCSR Gamma & Delta OCSR (`v1.1` / `v2.2`)** — a compact (`~54M` parameters) vision-autoregressive OCSR model covering organic molecules, stereochemistry, organometallic coordination complexes (dative bonds, compact `<h>` η-ligands, counterions), superatom abbreviations, and Markush structures.
 
 ## Key Features
 
-- **Native `bf16` + fused SwiGLU + `channels_last` ConvNeXt-Small FPN encoder** (`448×576` isotropic padding, chunked streaming `cross-KV` into a shared static workspace to keep peak VRAM low).
+- **Auto-detected checkpoint architecture (`Gamma` 222-tok `448×576` & `Delta` 224-tok `<h>` `512×640` + optional `mol_gate` weights)** via `DeltaOCSR` (alias for `GammaOCSR`).
+- **Native `bf16` + fused SwiGLU + `channels_last` ConvNeXt-Small FPN encoder** (isotropic padding from checkpoint `resolution`, chunked streaming `cross-KV` into a shared static workspace to keep peak VRAM low).
 - **Shared-pool CUDA Graphs (`use_cuda_graph=True`)**: pure PyTorch (zero `g++` / Triton / TensorRT dependencies), ONE shared `graph_pool_handle()` + static `cap=128` workspace across greedy/beam buckets with seamless eager fallback for sequences `> 128` tokens.
 - **Auto-routing (`<ord:spatial>` / `<ord:canon>`)** via built-in `ChemGraphHead` (98-element presence + 16 multiplicity/topology channels + 3-class `IonChargeHead`).
 - **Adaptive beam search (`greedy -> beam-8`)** with shared un-repeated cross-KV, active-batch compaction, tail-patience early stopping (`early_stop_k=6`, `early_stop_patience=24` kills looping straggler beams without truncating genuine longer hypotheses), and optional grammar-constrained fallback.
