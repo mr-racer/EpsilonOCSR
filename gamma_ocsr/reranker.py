@@ -9,7 +9,7 @@ Implements the exact production reranking recipe from ODAN-OCSR Gamma v1.1:
 """
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 import math
 import time
@@ -116,13 +116,20 @@ def rerank_beams(
     pre_expanded: Optional[str] = None,
     compute_veto: bool = True,
     per_item_timeout_s: Optional[float] = 5.0,
+    dual_beams: Optional[Sequence[Tuple[str, float, float, List[int]]]] = None,
+    dual_ring_xy_dists: Optional[Sequence[float]] = None,
+    dual_weight: float = 0.70,
 ) -> RerankedPrediction:
-    """Select the best candidate from decoded beams using the full Gamma v1.1 reranker.
+    """Select the best candidate from decoded beams using the full Gamma/Delta reranker.
 
-    Each element of `beams` is `(raw_esmiles, min_conf, norm_lp, token_ids)`.
+    Each element of `beams` (and optional `dual_beams`) is `(raw_esmiles, min_conf, norm_lp, token_ids)`.
+    When `dual_beams` is provided (e.g. secondary `<ord:spatial>` beams for `<ord:canon>` metals),
+    computes the exact 2-source Marginal-MAP mixture `[1.0, dual_weight]` matching `exp_002`.
+    When `dual_beams` is empty/`None`, behavior is bit-identical to single-source reranking.
     If no valid SMILES exists in any beam, returns an empty `cxsmiles=""` with `veto=True`.
     """
-    if not beams:
+    has_dual = bool(dual_beams) and float(dual_weight) > 0.0
+    if not beams and not has_dual:
         return RerankedPrediction("", "", [], 0.0, True, False, False)
 
     deadline = (
@@ -144,9 +151,10 @@ def rerank_beams(
 
     os_prior = prior if prior is not None else _default_prior()
     rxy_l = ring_xy_dists or []
+    dual_rxy_l = dual_ring_xy_dists or []
 
-    # Fast path for single greedy beam (avoids redundant Marginal MAP overhead while preserving canon_v3 & veto)
-    if len(beams) == 1:
+    # Fast path for single greedy beam without dual-order (zero overhead on organics!)
+    if len(beams) == 1 and not has_dual:
         raw_s, conf_v, _, tids = beams[0]
         parsed = _canonicalize_candidate(
             raw_s, enable_option_a=enable_option_a, pre_expanded=pre_expanded, deadline=deadline
@@ -164,62 +172,103 @@ def rerank_beams(
             veto = bool(float(conf_v) < 0.12)
         return RerankedPrediction(rep, raw_s, list(tids), float(conf_v), veto, is_met, is_mk)
 
-    groups: Dict[str, dict] = {}
-    for ri, (raw_s, conf_v, norm_lp, tids) in enumerate(beams):
-        if deadline is not None and groups and time.monotonic() >= deadline:
-            break
-        parsed = _canonicalize_candidate(raw_s, enable_option_a=enable_option_a, deadline=deadline)
-        if parsed is None:
-            continue
-        rep, gk, is_met, is_mk = parsed
-        tok_len = max(3, len(tids) if tids else len(tok.encode(raw_s)))
-        denom = float(tok_len ** length_penalty)
-        raw_lp = float(norm_lp) * denom
-        rxy = float(rxy_l[ri]) if ri < len(rxy_l) else 0.0
+    if beams and has_dual:
+        assert dual_beams is not None
+        src_list: List[Tuple[Sequence[Tuple[str, float, float, List[int]]], Sequence[float], float]] = [
+            (beams, rxy_l, 1.0),
+            (dual_beams, dual_rxy_l, float(dual_weight)),
+        ]
+    elif beams:
+        src_list = [(beams, rxy_l, 1.0)]
+    else:
+        assert dual_beams is not None
+        src_list = [(dual_beams, dual_rxy_l, 1.0)]
 
-        if gk not in groups:
-            pen, vt_h = pure_chem_head_score(
-                rep, c16, p98, w_carbon=w_carbon, head_ion_charge_probs=q3, w_ion_charge=w_q, q_conf_thresh=q_thr
-            )
-            groups[gk] = {
-                "smiles": rep,
-                "raw_esmiles": raw_s,
-                "token_ids": list(tids),
-                "best_beam_lp": float(norm_lp),
-                "lps": [(raw_lp, denom)],
-                "conf": float(conf_v),
-                "head_pen": pen,
-                "head_veto": vt_h,
-                "rxy": rxy,
-                "is_metal": is_met,
-                "is_markush": is_mk,
-                "pl": evaluate_plausibility(rep, prior=os_prior) if is_met else None,
-            }
-        else:
-            g = groups[gk]
-            g["lps"].append((raw_lp, denom))
-            g["conf"] = max(g["conf"], float(conf_v))
-            if float(norm_lp) > g["best_beam_lp"]:
-                g["best_beam_lp"] = float(norm_lp)
-                g["raw_esmiles"] = raw_s
-                g["token_ids"] = list(tids)
-            if rxy > 0.0 and (g["rxy"] == 0.0 or rxy < g["rxy"]):
-                g["rxy"] = rxy
+    src_ws = [sw for _, _, sw in src_list]
+    sum_sw = sum(src_ws)
+
+    groups: Dict[str, dict] = {}
+    timed_out = False
+    for si, (src_beams, src_rxy, _sw) in enumerate(src_list):
+        if timed_out:
+            break
+        for ri, (raw_s, conf_v, norm_lp, tids) in enumerate(src_beams):
+            if deadline is not None and groups and time.monotonic() >= deadline:
+                timed_out = True
+                break
+            parsed = _canonicalize_candidate(raw_s, enable_option_a=enable_option_a, deadline=deadline)
+            if parsed is None:
+                continue
+            rep, gk, is_met, is_mk = parsed
+            tok_len = max(3, len(tids) if tids else len(tok.encode(raw_s)))
+            denom = float(tok_len ** length_penalty)
+            raw_lp = float(norm_lp) * denom
+            rxy = float(src_rxy[ri]) if ri < len(src_rxy) else 0.0
+
+            if gk not in groups:
+                pen, vt_h = pure_chem_head_score(
+                    rep, c16, p98, w_carbon=w_carbon, head_ion_charge_probs=q3, w_ion_charge=w_q, q_conf_thresh=q_thr
+                )
+                src_lps: Dict[int, List[Tuple[float, float]]] = defaultdict(list)
+                src_lps[si].append((raw_lp, denom))
+                groups[gk] = {
+                    "smiles": rep,
+                    "raw_esmiles": raw_s,
+                    "token_ids": list(tids),
+                    "best_beam_lp": float(norm_lp),
+                    "src_lps": src_lps,
+                    "conf": float(conf_v),
+                    "head_pen": pen,
+                    "head_veto": vt_h,
+                    "rxy": rxy,
+                    "is_metal": is_met,
+                    "is_markush": is_mk,
+                    "pl": evaluate_plausibility(rep, prior=os_prior) if is_met else None,
+                }
+            else:
+                g = groups[gk]
+                g["src_lps"][si].append((raw_lp, denom))
+                g["conf"] = max(g["conf"], float(conf_v))
+                if float(norm_lp) > g["best_beam_lp"]:
+                    g["best_beam_lp"] = float(norm_lp)
+                    g["smiles"] = rep
+                    g["raw_esmiles"] = raw_s
+                    g["token_ids"] = list(tids)
+                if rxy > 0.0 and (g["rxy"] == 0.0 or rxy < g["rxy"]):
+                    g["rxy"] = rxy
 
     if not groups:
-        raw0, conf0, _, tids0 = beams[0]
+        fallback = beams[0] if beams else dual_beams[0]  # type: ignore[index]
+        raw0, conf0, _, tids0 = fallback
         return RerankedPrediction("", raw0, list(tids0), float(conf0), True, False, False)
 
     hf_cnt = Counter(g["pl"].heavy_formula for g in groups.values() if g["pl"] and g["pl"].valid)
     best_s = -1e18
     best_g = None
+    single_src = len(src_ws) == 1
     for g in groups.values():
-        prs = g["lps"]
-        mx = max(x[0] for x in prs)
-        ww = [math.exp(x[0] - mx) for x in prs]
-        z = sum(ww)
-        ed = sum(w * x[1] for w, x in zip(ww, prs)) / z
-        eff_lp = (mx + math.log(z)) / ed
+        if single_src:
+            prs = g["src_lps"][0]
+            mx = max(x[0] for x in prs)
+            ww = [math.exp(x[0] - mx) for x in prs]
+            z = sum(ww)
+            ed = sum(w * x[1] for w, x in zip(ww, prs)) / z
+            eff_lp = (mx + math.log(z)) / ed
+        else:
+            sp = []
+            for si, sw in enumerate(src_ws):
+                prs = g["src_lps"].get(si)
+                if prs:
+                    mx = max(x[0] for x in prs)
+                    ww = [math.exp(x[0] - mx) for x in prs]
+                    z = sum(ww)
+                    ed = sum(w * x[1] for w, x in zip(ww, prs)) / z
+                    elp = (mx + math.log(z)) / ed
+                else:
+                    elp = -1.6
+                sp.append((elp, sw))
+            m_el = max(x[0] for x in sp)
+            eff_lp = m_el + math.log(sum(sw * math.exp(elp - m_el) for elp, sw in sp) / sum_sw)
 
         pl = g["pl"]
         t1 = (w_hard * pl.tier1_severity) if (pl and pl.tier1_bad) else 0.0

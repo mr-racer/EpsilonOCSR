@@ -26,10 +26,11 @@ from .beta_esmiles import (
     OdanBetaTokenizer,
     compute_ring_r_xy_distance,
     expand_odan_beta_esmiles,
+    pure_chem_head_score,
     select_order_prefix,
 )
 from .beta_model import OdanBetaOCSRModel, _SharedDecodeGraphRunner
-from .chem_plausibility import AdaptedOSPrior, _default_prior
+from .chem_plausibility import AdaptedOSPrior, _default_prior, evaluate_plausibility
 from .eta_esmiles import make_gamma_v2_tokenizer
 from .fast_inference import ImageSource, _check_escalate_adaptive, open_image_source
 from .graph import cxsmiles_to_smiles_and_molfile, extract_graph_from_esmiles
@@ -184,6 +185,10 @@ class GammaOCSR:
         use_cuda_graph: bool = True,
         max_graph_batch: Optional[int] = None,
         per_item_timeout_s: float = 5.0,
+        dual_order_metals: bool = True,
+        dual_order_beam_size: Optional[int] = None,
+        dual_order_conf_thresh: Optional[float] = None,
+        dual_order_weight: float = 0.70,
     ) -> None:
         if mode not in ("greedy", "adaptive", "beam"):
             raise ValueError(f"Unsupported mode {mode!r}; expected 'greedy', 'adaptive', or 'beam'")
@@ -207,6 +212,16 @@ class GammaOCSR:
         self.num_workers = int(num_workers)
         self.use_cuda_graph = bool(use_cuda_graph) and (self.device.type == "cuda")
         self.per_item_timeout_s = float(per_item_timeout_s)
+        self.dual_order_metals = bool(dual_order_metals)
+        self.dual_order_beam_size = (
+            (6 if self.beam_size >= 6 else self.beam_size)
+            if dual_order_beam_size is None
+            else max(1, int(dual_order_beam_size))
+        )
+        self.dual_order_conf_thresh = (
+            float(dual_order_conf_thresh) if dual_order_conf_thresh is not None else None
+        )
+        self.dual_order_weight = float(dual_order_weight)
         self.reranker_cfg = {**DEFAULT_RERANKER_CFG, **(reranker_cfg or {})}
         self.prior = prior if prior is not None else _default_prior()
         self._lock = threading.RLock()
@@ -252,7 +267,8 @@ class GammaOCSR:
             n_vis_est = (self.canvas_h // 16) * (self.canvas_w // 16)
             _, compute_dt = self.model._inference_amp_and_dtype(self.device)
             b_cap = min(int(max_graph_batch), _SharedDecodeGraphRunner.BUCKETS_GREEDY[-1])
-            bk_cap = max(64, b_cap, min(8, b_cap) * self.beam_size)
+            max_k = max(self.beam_size, self.dual_order_beam_size if self.dual_order_metals else 1)
+            bk_cap = max(64, b_cap, min(8, b_cap) * max_k)
             self.model._get_decode_graph_runner(b_cap, n_vis_est, compute_dt, bk_needed=bk_cap)
 
     def close(self) -> None:
@@ -340,6 +356,7 @@ class GammaOCSR:
         item_rxy: List[List[float]],
         esc_saved_kv: Dict[int, Tuple[List[torch.Tensor], List[torch.Tensor], Optional[torch.Tensor]]],
         need_coords: bool,
+        save_kv_set: Optional[set[int]] = None,
         timed_out_items: Optional[set[int]] = None,
     ) -> None:
         # Chunk escalated subset to <= 8 so B_esc * K <= 64 always fits Shared-Pool CUDA Graph buckets!
@@ -452,8 +469,172 @@ class GammaOCSR:
 
                 item_beams[b_i] = decoded
                 item_rxy[b_i] = rxy_dists
-                if need_coords:
+                if need_coords or (save_kv_set is not None and b_i in save_kv_set):
                     esc_saved_kv[b_i] = kv1
+
+    def _should_run_metal_dual_order(
+        self,
+        beams: Sequence[Tuple[str, float, float, List[int]]],
+        route: str,
+        c16: Optional[List[float]],
+        p98: Optional[List[float]],
+        q3: Optional[List[float]],
+    ) -> bool:
+        """Decide whether a metal-routed crop needs a secondary `<ord:spatial>` beam pass.
+
+        Strictly metal-only (`route == PREFIX_CANON`): organics return `False` immediately.
+        When `dual_order_conf_thresh is None`, triggers on 100% of metal-routed crops with zero CPU overhead.
+        """
+        if route != PREFIX_CANON:
+            return False
+        if self.dual_order_conf_thresh is None:
+            return True
+        if not beams:
+            return True
+        raw0, conf0 = beams[0][0], float(beams[0][1])
+        if not raw0 or conf0 < self.dual_order_conf_thresh:
+            return True
+        exp0 = expand_odan_beta_esmiles(raw0)
+        if not exp0:
+            return True
+        _, vt_h = pure_chem_head_score(
+            exp0,
+            c16,
+            p98,
+            w_carbon=self.reranker_cfg["w_carbon"],
+            head_ion_charge_probs=q3,
+            w_ion_charge=self.reranker_cfg["w_ion_charge"],
+            q_conf_thresh=self.reranker_cfg["q_conf_thresh"],
+        )
+        if vt_h:
+            return True
+        pl = evaluate_plausibility(exp0, prior=self.prior)
+        return bool((not pl.valid) or pl.tier1_bad or pl.salt_unbalanced)
+
+    def _run_dual_spatial_subset(
+        self,
+        dual_indices: List[int],
+        esc_saved_kv: Dict[int, Tuple[List[torch.Tensor], List[torch.Tensor], Optional[torch.Tensor]]],
+        vt: Optional[torch.Tensor],
+        vp: Optional[torch.Tensor],
+        vm: Optional[torch.Tensor],
+        c16_t: torch.Tensor,
+        p98_l: torch.Tensor,
+        vhw_t: torch.Tensor,
+        compute_dt: torch.dtype,
+        dual_beams: List[List[Tuple[str, float, float, List[int]]]],
+        dual_rxy: List[List[float]],
+    ) -> None:
+        """Run a batched secondary `<ord:spatial>` beam pass on metal crops reusing `esc_saved_kv`.
+
+        Reads strictly from `esc_saved_kv` (never `runner.ws_cross_k`) so in-place CUDA Graph workspace
+        writes from the primary beam pass cannot corrupt visual cross-KV. Secondary timeouts leave
+        `dual_beams[b_i]` empty without discarding already-valid primary `<ord:canon>` beams.
+        """
+        dual_k = self.dual_order_beam_size
+        dual_esk = min(self.early_stop_k, dual_k)
+        dual_bs = _SharedDecodeGraphRunner.BUCKETS_BEAM[-1] if self.use_cuda_graph else max(8, min(24, len(dual_indices)))
+        n_layers = self.model.n_layers
+
+        for ds in range(0, len(dual_indices), dual_bs):
+            sub_i = dual_indices[ds : ds + dual_bs]
+            idx_t = torch.tensor(sub_i, dtype=torch.long, device=self.device)
+            sec_pref_t = torch.full((len(sub_i),), self.tok.spatial_token_id, dtype=torch.long, device=self.device)
+
+            sub_ck = [torch.cat([esc_saved_kv[b_i][0][li] for b_i in sub_i], dim=0) for li in range(n_layers)]
+            sub_cv = [torch.cat([esc_saved_kv[b_i][1][li] for b_i in sub_i], dim=0) for li in range(n_layers)]
+            has_any_am = any(esc_saved_kv[b_i][2] is not None for b_i in sub_i)
+            if has_any_am:
+                n_v = sub_ck[0].shape[2]
+                sub_am: Optional[torch.Tensor] = torch.cat(
+                    [
+                        esc_saved_kv[b_i][2]
+                        if esc_saved_kv[b_i][2] is not None
+                        else torch.zeros((1, 1, 1, n_v), device=self.device, dtype=compute_dt)
+                        for b_i in sub_i
+                    ],
+                    dim=0,
+                )
+            else:
+                sub_am = None
+
+            sub_enc = (
+                sub_ck[0],
+                sub_cv[0],
+                None,
+                c16_t.index_select(0, idx_t),
+                p98_l.index_select(0, idx_t),
+            )
+            sec_res, _, _ = self.model.generate_beam(
+                sub_ck[0],
+                self.tok.bos_token_id,
+                sec_pref_t,
+                self.tok.eos_token_id,
+                self.tok.pad_token_id,
+                beam_size=dual_k,
+                max_new_tokens=self.max_new_tokens,
+                length_penalty=self.length_penalty,
+                valid_grid_hw=vhw_t.index_select(0, idx_t),
+                encoder_out=sub_enc,
+                sync_every=8,
+                compact_batch=True,
+                early_stopping=self.early_stopping,
+                early_stop_k=dual_esk,
+                early_stop_patience=self.early_stop_patience,
+                precomputed_cross_kv=(sub_ck, sub_cv, sub_am),
+                use_cuda_graph=self.use_cuda_graph,
+                per_item_timeout_s=self.per_item_timeout_s,
+            )
+
+            for b_i, cands_b in zip(sub_i, sec_res):
+                if not cands_b:
+                    continue
+                decoded = [
+                    (self.tok.decode(sq, skip_special=True), float(cf), float(sc), list(sq))
+                    for sc, sq, cf in cands_b
+                ]
+                if self.grammar_fallback and vt is not None and vp is not None and not any(
+                    expand_odan_beta_esmiles(d[0]) for d in decoded
+                ):
+                    enc1 = (
+                        vt[b_i : b_i + 1],
+                        vp[b_i : b_i + 1],
+                        vm[b_i : b_i + 1] if vm is not None else None,
+                        c16_t[b_i : b_i + 1],
+                        p98_l[b_i : b_i + 1],
+                    )
+                    cands_fb = generate_beam_grammar_constrained(
+                        self.model,
+                        self.tok,
+                        enc1,
+                        self.tok.spatial_token_id,
+                        beam_size=dual_k,
+                        max_new_tokens=self.max_new_tokens,
+                        length_penalty=self.length_penalty,
+                    )
+                    dec_fb = [
+                        (self.tok.decode(sq, skip_special=True), float(cf), float(sc), list(sq))
+                        for sc, sq, cf in cands_fb
+                    ]
+                    if any(expand_odan_beta_esmiles(d[0]) for d in dec_fb):
+                        decoded = dec_fb
+
+                rxy_dists = [0.0] * len(decoded)
+                if any("<r>" in d[0] for d in decoded):
+                    traces = self.model.score_ring_grounding_xy(
+                        None,
+                        None,
+                        None,
+                        [d[3] for d in decoded],
+                        self.tok.pad_token_id,
+                        precomputed_cross_kv=esc_saved_kv[b_i],
+                    )
+                    for ci_b, (d_ent, tr) in enumerate(zip(decoded, traces)):
+                        if "<r>" in d_ent[0]:
+                            rxy_dists[ci_b] = compute_ring_r_xy_distance(d_ent[0], d_ent[3], tr, self.tok)
+
+                dual_beams[b_i] = decoded
+                dual_rxy[b_i] = rxy_dists
 
     @torch.inference_mode()
     def predict_prepared_gpu(
@@ -618,13 +799,20 @@ class GammaOCSR:
 
             eff_k = 1 if self.mode == "greedy" else self.beam_size
             is_adapt = (self.mode == "adaptive") and (eff_k > 1)
+            use_dual_metals = self.dual_order_metals and (eff_k > 1) and (self.dual_order_beam_size > 0) and (self.dual_order_weight > 0.0)
+            metal_kv_set: Optional[set[int]] = (
+                {i for i, r in enumerate(routes) if r == PREFIX_CANON} if use_dual_metals else None
+            )
 
             item_beams: List[List[Tuple[str, float, float, List[int]]]] = [[] for _ in range(B_ok)]
             item_rxy: List[List[float]] = [[] for _ in range(B_ok)]
+            dual_item_beams: List[List[Tuple[str, float, float, List[int]]]] = [[] for _ in range(B_ok)]
+            dual_item_rxy: List[List[float]] = [[] for _ in range(B_ok)]
             pre_expanded: List[Optional[str]] = [None] * B_ok
             greedy_xy: Optional[List[List[Tuple[float, float]]]] = None
             greedy_cf: Optional[List[List[float]]] = [] if return_atoms_bonds else None
             esc_set: set[int] = set()
+            esc_order: List[int] = []
             esc_saved_kv: Dict[int, Tuple[List[torch.Tensor], List[torch.Tensor], Optional[torch.Tensor]]] = {}
             timed_out_items: set[int] = set()
 
@@ -705,21 +893,52 @@ class GammaOCSR:
 
                 if esc_indices:
                     esc_set = set(esc_indices)
+                    esc_order = esc_indices
                     self._run_beam_subset(
                         esc_indices, slot_map, cross_k, cross_v, attn_mask,
                         vt_keep, vp_keep, vm_keep, c16_t, p98_l, vhw_t, pref_ids,
                         eff_k, item_beams, item_rxy, esc_saved_kv, return_atoms_bonds,
+                        save_kv_set=metal_kv_set,
                         timed_out_items=timed_out_items,
                     )
             else:
                 all_idx = list(range(B_ok))
                 esc_set = set(all_idx)
+                esc_order = all_idx
                 self._run_beam_subset(
                     all_idx, list(range(B_ok)), cross_k, cross_v, attn_mask,
                     vt_keep, vp_keep, vm_keep, c16_t, p98_l, vhw_t, pref_ids,
                     eff_k, item_beams, item_rxy, esc_saved_kv, return_atoms_bonds,
+                    save_kv_set=metal_kv_set,
                     timed_out_items=timed_out_items,
                 )
+
+            # Secondary `<ord:spatial>` beam pass strictly for metal-routed items, reusing `esc_saved_kv`!
+            if use_dual_metals and esc_order:
+                dual_indices = [
+                    b_i
+                    for b_i in esc_order
+                    if (b_i not in timed_out_items)
+                    and (routes[b_i] == PREFIX_CANON)
+                    and (b_i in esc_saved_kv)
+                    and self._should_run_metal_dual_order(
+                        item_beams[b_i], routes[b_i], c16_cpu[b_i], p98_cpu[b_i], q3_cpu[b_i]
+                    )
+                ]
+                if dual_indices:
+                    self._run_dual_spatial_subset(
+                        dual_indices,
+                        esc_saved_kv,
+                        vt_keep,
+                        vp_keep,
+                        vm_keep,
+                        c16_t,
+                        p98_l,
+                        vhw_t,
+                        compute_dt,
+                        dual_item_beams,
+                        dual_item_rxy,
+                    )
 
             # Rerank: skip redundant pure_chem_head_score on 1-beam non-escalated items; parallelize across threads
             def _rerank_one(b_i: int) -> Optional[RerankedPrediction]:
@@ -738,6 +957,9 @@ class GammaOCSR:
                     pre_expanded=pre_expanded[b_i],
                     compute_veto=False,
                     per_item_timeout_s=self.per_item_timeout_s,
+                    dual_beams=dual_item_beams[b_i] or None,
+                    dual_ring_xy_dists=dual_item_rxy[b_i] or None,
+                    dual_weight=self.dual_order_weight,
                 )
 
             if self._io_pool is not None and len(esc_set) >= 2:
