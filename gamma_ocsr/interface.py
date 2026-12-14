@@ -340,6 +340,7 @@ class GammaOCSR:
         item_rxy: List[List[float]],
         esc_saved_kv: Dict[int, Tuple[List[torch.Tensor], List[torch.Tensor], Optional[torch.Tensor]]],
         need_coords: bool,
+        timed_out_items: Optional[set[int]] = None,
     ) -> None:
         # Chunk escalated subset to <= 8 so B_esc * K <= 64 always fits Shared-Pool CUDA Graph buckets!
         esc_bs = _SharedDecodeGraphRunner.BUCKETS_BEAM[-1] if self.use_cuda_graph else max(8, min(32, len(indices)))
@@ -390,9 +391,16 @@ class GammaOCSR:
                 early_stop_patience=self.early_stop_patience,
                 precomputed_cross_kv=(sub_ck, sub_cv, sub_am),
                 use_cuda_graph=self.use_cuda_graph,
+                per_item_timeout_s=self.per_item_timeout_s,
             )
 
             for local_j, (b_i, cands_b) in enumerate(zip(sub_i, b_res)):
+                if not cands_b:
+                    if timed_out_items is not None:
+                        timed_out_items.add(b_i)
+                    item_beams[b_i] = []
+                    item_rxy[b_i] = []
+                    continue
                 decoded = [
                     (self.tok.decode(sq, skip_special=True), float(cf), float(sc), list(sq))
                     for sc, sq, cf in cands_b
@@ -618,6 +626,7 @@ class GammaOCSR:
             greedy_cf: Optional[List[List[float]]] = [] if return_atoms_bonds else None
             esc_set: set[int] = set()
             esc_saved_kv: Dict[int, Tuple[List[torch.Tensor], List[torch.Tensor], Optional[torch.Tensor]]] = {}
+            timed_out_items: set[int] = set()
 
             enc_meta = (cross_k[0], cross_v[0], None, c16_t, p98_l)
 
@@ -639,14 +648,17 @@ class GammaOCSR:
                     out_conf_traces=greedy_cf,
                     use_cuda_graph=self.use_cuda_graph,
                     out_slot_map=slot_map,
+                    per_item_timeout_s=self.per_item_timeout_s,
                 )
                 mc_cpu = min_conf.float().cpu().tolist()
-                raw_strs = [self.tok.decode(sq, skip_special=True) for sq in seqs]
+                raw_strs = [self.tok.decode(sq, skip_special=True) if sq else "" for sq in seqs]
 
                 if is_adapt:
                     w_carbon = self.reranker_cfg["w_carbon"]
 
                     def _chk(b_i: int):
+                        if not seqs[b_i]:
+                            return (False, None, False)
                         return _check_escalate_adaptive(
                             raw_strs[b_i],
                             float(mc_cpu[b_i]),
@@ -668,6 +680,9 @@ class GammaOCSR:
 
                 esc_indices: List[int] = []
                 for b_i, (do_esc, exp_g, _) in enumerate(chk_res):
+                    if not seqs[b_i]:
+                        timed_out_items.add(b_i)
+                        continue
                     if do_esc:
                         esc_indices.append(b_i)
                         continue
@@ -694,6 +709,7 @@ class GammaOCSR:
                         esc_indices, slot_map, cross_k, cross_v, attn_mask,
                         vt_keep, vp_keep, vm_keep, c16_t, p98_l, vhw_t, pref_ids,
                         eff_k, item_beams, item_rxy, esc_saved_kv, return_atoms_bonds,
+                        timed_out_items=timed_out_items,
                     )
             else:
                 all_idx = list(range(B_ok))
@@ -702,10 +718,13 @@ class GammaOCSR:
                     all_idx, list(range(B_ok)), cross_k, cross_v, attn_mask,
                     vt_keep, vp_keep, vm_keep, c16_t, p98_l, vhw_t, pref_ids,
                     eff_k, item_beams, item_rxy, esc_saved_kv, return_atoms_bonds,
+                    timed_out_items=timed_out_items,
                 )
 
             # Rerank: skip redundant pure_chem_head_score on 1-beam non-escalated items; parallelize across threads
-            def _rerank_one(b_i: int) -> RerankedPrediction:
+            def _rerank_one(b_i: int) -> Optional[RerankedPrediction]:
+                if b_i in timed_out_items or not item_beams[b_i]:
+                    return None
                 return rerank_beams(
                     item_beams[b_i],
                     self.tok,
@@ -732,6 +751,8 @@ class GammaOCSR:
             if return_atoms_bonds:
                 esc_need_xy: List[int] = []
                 for b_i in range(B_ok):
+                    if b_i in timed_out_items or ranked[b_i] is None:
+                        continue
                     if b_i in esc_set and b_i in esc_saved_kv:
                         esc_need_xy.append(b_i)
                     elif greedy_xy is not None and greedy_cf is not None:
@@ -739,7 +760,7 @@ class GammaOCSR:
                         cf_all[b_i] = greedy_cf[b_i]
 
                 if esc_need_xy:
-                    esc_seqs = [ranked[b_i].token_ids for b_i in esc_need_xy]
+                    esc_seqs = [ranked[b_i].token_ids for b_i in esc_need_xy]  # type: ignore[union-attr]
                     cat_ck = [
                         torch.cat([esc_saved_kv[b_i][0][li] for b_i in esc_need_xy], dim=0)
                         for li in range(self.model.n_layers)
@@ -772,6 +793,8 @@ class GammaOCSR:
 
         for b_i, orig_i in enumerate(ok_idx):
             rp = ranked[b_i]
+            if rp is None:
+                continue
             out_items[orig_i] = GpuBatchItem(
                 cxsmiles=rp.cxsmiles,
                 raw_esmiles=rp.raw_esmiles,

@@ -318,3 +318,71 @@ def test_mol_gate_head_optional_architecture():
         c16_b, p98_b, q3_b = head.forward_with_charge(tokens)
     assert c16.shape == (2, 16) and p98.shape == (2, 98) and q3.shape == (2, 3) and mg.shape == (2,)
     assert torch.allclose(c16, c16_b) and torch.allclose(p98, p98_b) and torch.allclose(q3, q3_b)
+
+
+def test_decode_per_item_timeout_returns_empty(monkeypatch):
+    try:
+        import torch
+        import gamma_ocsr.beta_model as bm
+        from gamma_ocsr.beta_model import OdanBetaOCSRModel
+    except ImportError as exc:
+        import pytest
+        pytest.skip(f"optional dep missing: {exc}")
+
+    # Минимальная заглушка декодера: не генерирует EOS, но шаг продвигает монотонные часы.
+    model = OdanBetaOCSRModel.__new__(OdanBetaOCSRModel)
+    torch.nn.Module.__init__(model)
+    model.n_layers = 1
+    model.n_heads = 2
+    model.head_dim = 8
+    model.d_model = 16
+    model.vocab_size = 10
+    model.max_seq_len = 64
+    model.embed_tokens = torch.nn.Embedding(10, 16)
+    model._decode_graph_runner = None
+
+    now = [0.0]
+    monkeypatch.setattr(bm.time, "monotonic", lambda: now[0])
+
+    def fake_step(tok_ids, pos, self_k, self_v, cross_k, cross_v, attn_mask, beam_k=1, need_coord_head=True):
+        now[0] += 2.0
+        n = tok_ids.shape[0]
+        logits = torch.full((n, 10), -5.0)
+        logits[:, 4] = 5.0  # не EOS (eos_id=2)
+        cc = torch.zeros((n, 3)) if need_coord_head else None
+        return logits, cc
+
+    def fake_prefill(tok_ids, self_k, self_v, cross_k, cross_v, attn_mask, beam_k=1, need_coord_head=True):
+        n = tok_ids.shape[0]
+        logits = torch.full((n, 10), -5.0)
+        logits[:, 4] = 5.0
+        cc = torch.zeros((n, 3)) if need_coord_head else None
+        return logits, cc
+
+    model._decode_step_static = fake_step
+    model._prefill_prefix_static = fake_prefill
+
+    ck = [torch.zeros((1, 2, 4, 8))]
+    cv = [torch.zeros((1, 2, 4, 8))]
+    enc_meta = (ck[0], cv[0], None, torch.zeros((1, 16)), torch.zeros((1, 98)))
+
+    # Beam search с per_item_timeout_s=5.0 обрывается кооперативно и отдаёт [] вместо зависания.
+    res_beam, _, _ = model.generate_beam(
+        ck[0], bos_id=1, prefix_id=3, eos_id=2, pad_id=0,
+        beam_size=2, max_new_tokens=60, encoder_out=enc_meta,
+        precomputed_cross_kv=(ck, cv, None), use_cuda_graph=False,
+        per_item_timeout_s=5.0,
+    )
+    assert res_beam == [[]]
+    assert now[0] < 20.0
+
+    # Greedy с per_item_timeout_s=5.0 тоже обрывается кооперативно и отдаёт [].
+    now[0] = 0.0
+    seqs_g, xy_g, _, _, _ = model.generate_greedy(
+        ck[0], bos_id=1, prefix_id=3, eos_id=2,
+        max_new_tokens=60, encoder_out=enc_meta,
+        precomputed_cross_kv=(ck, cv, None), use_cuda_graph=False,
+        per_item_timeout_s=5.0,
+    )
+    assert seqs_g == [[]] and xy_g == [[]]
+    assert now[0] < 20.0

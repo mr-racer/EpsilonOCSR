@@ -16,6 +16,7 @@ Upgrades over ODAN-OCSR Alpha (`model.py`) while keeping 100% backwards compatib
 from __future__ import annotations
 
 import math
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -949,6 +950,7 @@ class OdanBetaOCSRModel(nn.Module):
         out_conf_traces: Optional[List[List[float]]] = None,
         use_cuda_graph: bool = True,
         out_slot_map: Optional[List[int]] = None,
+        per_item_timeout_s: Optional[float] = None,
     ) -> Tuple[List[List[int]], List[List[Tuple[float, float]]], torch.Tensor, torch.Tensor, torch.Tensor]:
         """Fast static-KV greedy decoding with Shared-Pool CUDA Graphs, zero per-token CPU sync, and compaction.
 
@@ -1046,7 +1048,12 @@ class OdanBetaOCSRModel(nn.Module):
 
             eff_sync = max(1, min(sync_every, 4 if B <= 4 else sync_every))
             max_written = 2
+            t_start = time.monotonic() if (per_item_timeout_s is not None and per_item_timeout_s > 0.0) else None
+            timed_out_orig: set[int] = set()
             for step in range(1, max_new_tokens):
+                if t_start is not None and (time.monotonic() - t_start) >= per_item_timeout_s * max(1, active_orig.shape[0]):
+                    timed_out_orig.update(int(x) for x in active_orig[~cur_fin].cpu().tolist())
+                    break
                 pos = step + 1
                 end_pos = pos + 1
                 n_act = active_orig.shape[0]
@@ -1106,6 +1113,9 @@ class OdanBetaOCSRModel(nn.Module):
                     n_alive = int((~cur_fin).sum().item())
                     if n_alive == 0:
                         break
+                    if t_start is not None and (time.monotonic() - t_start) >= per_item_timeout_s * n_alive:
+                        timed_out_orig.update(int(x) for x in active_orig[~cur_fin].cpu().tolist())
+                        break
                     if compact_batch and n_act > 4 and n_alive <= (n_act * 2) // 3:
                         keep = (~cur_fin).nonzero(as_tuple=True)[0]
                         if graph_active:
@@ -1153,6 +1163,12 @@ class OdanBetaOCSRModel(nn.Module):
             if out_conf_traces is not None:
                 out_conf_traces.clear()
             for b in range(B):
+                if b in timed_out_orig:
+                    seqs.append([])
+                    xy_traces.append([])
+                    if out_conf_traces is not None and cf_rows is not None:
+                        out_conf_traces.append([])
+                    continue
                 r = rows[b]
                 try:
                     end_i = r.index(eos_id, 2) + 1
@@ -1190,6 +1206,7 @@ class OdanBetaOCSRModel(nn.Module):
         precomputed_cross_kv: Optional[Tuple[List[torch.Tensor], List[torch.Tensor], Optional[torch.Tensor]]] = None,
         use_cuda_graph: bool = True,
         out_slot_map: Optional[List[int]] = None,
+        per_item_timeout_s: Optional[float] = None,
     ) -> Tuple[List[List[Tuple[float, List[int], float]]], torch.Tensor, torch.Tensor]:
         """Exact GPU-resident A* Beam Search with shared un-repeated cross-KV and Shared-Pool CUDA Graphs.
 
@@ -1217,9 +1234,10 @@ class OdanBetaOCSRModel(nn.Module):
                 precomputed_cross_kv=precomputed_cross_kv,
                 use_cuda_graph=use_cuda_graph,
                 out_slot_map=out_slot_map,
+                per_item_timeout_s=per_item_timeout_s,
             )
             mc_l = min_conf.float().cpu().tolist()
-            return [[(0.0, sq, float(cf))] for sq, cf in zip(seqs, mc_l)], pred_counts, pred_presence
+            return [([(0.0, sq, float(cf))] if sq else []) for sq, cf in zip(seqs, mc_l)], pred_counts, pred_presence
 
         stop_k = max(1, min(K, int(early_stop_k))) if early_stop_k is not None else K
         device = self.embed_tokens.weight.device
@@ -1357,8 +1375,13 @@ class OdanBetaOCSRModel(nn.Module):
             eff_sync = max(1, min(sync_every, 4 if B <= 4 else sync_every))
             max_t = 0
             k_two = min(K * 2, K * V)
+            t_start = time.monotonic() if (per_item_timeout_s is not None and per_item_timeout_s > 0.0) else None
+            timed_out_orig: set[int] = set()
 
             for step_t in range(2, max_new_tokens + 1):
+                if t_start is not None and (time.monotonic() - t_start) >= per_item_timeout_s * max(1, active_orig.shape[0]):
+                    timed_out_orig.update(int(x) for x in active_orig.cpu().tolist())
+                    break
                 t = step_t - 1
                 pos = step_t
                 end_pos = pos + 1
@@ -1495,6 +1518,9 @@ class OdanBetaOCSRModel(nn.Module):
                     n_alive = int((~done_mask).sum().item())
                     if n_alive == 0:
                         break
+                    if t_start is not None and (time.monotonic() - t_start) >= per_item_timeout_s * n_alive:
+                        timed_out_orig.update(int(x) for x in active_orig[~done_mask].cpu().tolist())
+                        break
                     if compact_batch and n_act > 2 and n_alive <= (n_act * 3) // 4:
                         done_idx = done_mask.nonzero(as_tuple=True)[0]
                         done_orig = active_orig[done_idx]
@@ -1590,6 +1616,9 @@ class OdanBetaOCSRModel(nn.Module):
 
             results: List[List[Tuple[float, List[int], float]]] = []
             for b in range(B):
+                if b in timed_out_orig:
+                    results.append([])
+                    continue
                 p_id = int(pref_cpu[b])
                 cands: List[Tuple[float, List[int], float]] = []
                 for k in range(K):
