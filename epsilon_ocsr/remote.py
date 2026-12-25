@@ -1,4 +1,4 @@
-"""Remote Celery / FastAPI serving helpers for GammaOCSR.
+"""Remote Celery / FastAPI serving helpers for Epsilon OCSR.
 
 Wire-compatible with `molscribe.remote` / `rxnscribe.molscribe_client.CeleryMolScribe`:
 accepts a list of base64-encoded PNG/JPEG images and returns the list from `predict_images`.

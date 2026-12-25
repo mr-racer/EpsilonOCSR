@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "gamma-ocsr"
-version = "2.2.0"
-description = "ODAN-OCSR Gamma & Delta OCSR inference engine (organic, organometallic, and Markush OCSR)"
+name = "epsilon-ocsr"
+version = "3.0.0"
+description = "Epsilon OCSR: structures of organic molecules, metal complexes and Markush templates from article pictures"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -21,7 +21,7 @@ hub = ["huggingface_hub>=0.24"]
 remote = ["celery>=5.3"]
 
 [tool.setuptools.packages.find]
-include = ["gamma_ocsr*"]
+include = ["epsilon_ocsr*"]
 
 [tool.setuptools.package-data]
-gamma_ocsr = ["data/*.json", "data/*.csv"]
+epsilon_ocsr = ["data/*.json", "data/*.csv"]

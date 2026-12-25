@@ -1,4 +1,4 @@
-"""GammaOCSR — Production Inference Package for ODAN-OCSR Gamma & Delta (`DeltaOCSR`)."""
+"""Epsilon OCSR: structures of organic molecules, metal complexes and Markush templates from article pictures."""
 from __future__ import annotations
 
 from .abbreviations import clean_label, resolve_abbreviation_to_star
@@ -19,9 +19,10 @@ from .chem_plausibility import AdaptedOSPrior, PlausibilityReport, evaluate_plau
 from .eta_esmiles import expand_eta_tags_in_rw, fold_eta_to_esmiles, make_gamma_v2_tokenizer
 from .graph import cxsmiles_to_smiles_and_molfile, extract_graph_from_esmiles
 from .metal_canon_v4 import canon_v3, canonical_equiv_key, drawn_smiles_v4, is_n4_macrocycle_metal, repair_v4
+from .rules import settle, settle_esmiles
 from .reranker import DEFAULT_RERANKER_CFG, RerankedPrediction, rerank_beams
 
-__version__ = "2.2.0"
+__version__ = "3.0.0"
 
 __all__ = [
     "AdaptedOSPrior",
@@ -29,6 +30,7 @@ __all__ = [
     "COUNT_NAMES_BETA",
     "DEFAULT_RERANKER_CFG",
     "DeltaOCSR",
+    "EpsilonOCSR",
     "GammaOCSR",
     "GpuBatchItem",
     "OdanBetaTokenizer",
@@ -57,11 +59,13 @@ __all__ = [
     "rerank_beams",
     "resolve_abbreviation_to_star",
     "select_order_prefix",
+    "settle",
+    "settle_esmiles",
 ]
 
 
 def __getattr__(name: str):
-    if name in ("DeltaOCSR", "GammaOCSR", "GpuBatchItem", "PreprocessedCrop"):
+    if name in ("EpsilonOCSR", "DeltaOCSR", "GammaOCSR", "GpuBatchItem", "PreprocessedCrop"):
         from . import interface
         return getattr(interface, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

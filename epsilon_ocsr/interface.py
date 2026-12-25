@@ -1,10 +1,10 @@
-"""Production Inference Interface for GammaOCSR (`ODAN-OCSR Gamma v1.1`).
+"""Production inference interface of Epsilon OCSR.
 
 Single-pass low-VRAM batch engine combining:
   - Native `bf16` weights + fused SwiGLU + `channels_last` ConvNeXt-Small FPN encoder (chunked to cap VRAM).
   - Auto-routing `<ord:spatial>` / `<ord:canon>` via `ChemGraphHead`.
   - Single-pass `cross-KV` precomputation shared across greedy, beam, ring-XY, and `CoordConfHead` passes.
-  - Shared-pool CUDA Graphs (`cap=128`, zero `g++` / extra deps) with automatic eager fallback for `>128` tokens.
+  - Shared-pool CUDA Graphs (zero `g++` / extra deps) with automatic eager fallback for long answers.
   - Adaptive escalation (`greedy -> beam-K` with configurable `early_stop_k`) + direct `(xy, conf)` reuse
     for non-escalated greedy crops (eliminates redundant second decoder pass for ~80-85% of crops).
   - Clean two-stage API (`preprocess_image` -> `predict_prepared_gpu` -> `postprocess_item`) so both
@@ -13,7 +13,7 @@ Single-pass low-VRAM batch engine combining:
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -29,6 +29,8 @@ from .beta_esmiles import (
     pure_chem_head_score,
     select_order_prefix,
 )
+from . import choice, rules
+from .cpu_pool import CpuPool
 from .beta_model import OdanBetaOCSRModel, _SharedDecodeGraphRunner
 from .chem_plausibility import AdaptedOSPrior, _default_prior, evaluate_plausibility
 from .eta_esmiles import make_gamma_v2_tokenizer
@@ -77,6 +79,10 @@ class GpuBatchItem:
     conf_trace: Optional[List[float]]
     orig_wh: Tuple[int, int]
     rxry: Tuple[float, float]
+    signals: Dict[str, float] = field(default_factory=dict)
+    searched: bool = False
+    route: str = ""
+    record: Optional[Dict[str, Any]] = None
 
 
 def _prepare_one_image(src: ImageSource, canvas_h: int, canvas_w: int) -> Optional[PreprocessedCrop]:
@@ -157,8 +163,14 @@ def _prepare_chunk_with_geom(
     return u8_t, vhw_t, ok_idx, bad_idx, orig_whs, rxrys
 
 
-class GammaOCSR:
-    """Turnkey production OCSR engine for ODAN-OCSR Gamma & Delta (`v1.1` / `v2.2`) checkpoints."""
+class EpsilonOCSR:
+    """Turnkey engine for Epsilon checkpoints. Reads the older Delta and Gamma weights as well."""
+
+    calibration: Optional[Dict[str, Any]] = None
+    keep_records: bool = False
+    refuse: bool = True
+    beam_pictures: int = _SharedDecodeGraphRunner.BEAM_PICTURES
+    _cpu: CpuPool = CpuPool(0, {})
 
     def __init__(
         self,
@@ -189,6 +201,11 @@ class GammaOCSR:
         dual_order_beam_size: Optional[int] = None,
         dual_order_conf_thresh: Optional[float] = None,
         dual_order_weight: float = 0.70,
+        calibration: Union[str, Path, Dict[str, Any], None] = "auto",
+        keep_records: bool = False,
+        beam_pictures: Optional[int] = None,
+        cpu_workers: int = 6,
+        refuse: bool = True,
     ) -> None:
         if mode not in ("greedy", "adaptive", "beam"):
             raise ValueError(f"Unsupported mode {mode!r}; expected 'greedy', 'adaptive', or 'beam'")
@@ -224,6 +241,14 @@ class GammaOCSR:
         self.dual_order_weight = float(dual_order_weight)
         self.reranker_cfg = {**DEFAULT_RERANKER_CFG, **(reranker_cfg or {})}
         self.prior = prior if prior is not None else _default_prior()
+        # Learned choice and confidence belong to the Epsilon weights. Older weights run with the plain rule.
+        self.calibration = choice.load() if calibration == "auto" else (
+            calibration if calibration is None or isinstance(calibration, dict) else choice.load(str(calibration))
+        )
+        self.keep_records = bool(keep_records)
+        self.refuse = bool(refuse)
+        if beam_pictures is not None:
+            self.beam_pictures = _SharedDecodeGraphRunner._next_bucket(int(beam_pictures), _SharedDecodeGraphRunner.BUCKETS_BEAM)
         self._lock = threading.RLock()
 
         ck = torch.load(str(model_path), map_location="cpu", weights_only=False)
@@ -262,24 +287,34 @@ class GammaOCSR:
         self.canvas_h, self.canvas_w = int(canvas_hw[0]), int(canvas_hw[1])
         self._io_pool = ThreadPoolExecutor(max_workers=self.num_workers) if self.num_workers > 0 else None
 
+        # The choice among the variants runs in separate processes, see `cpu_pool.py`. `cpu_workers=0` keeps it here.
+        self._cpu = CpuPool(int(cpu_workers), self._kept())
+        if max_graph_batch is not None and max_graph_batch > 1:
+            self._cpu.start()
+
         # Optionally pre-size shared CUDA graph workspace up front so prod never resizes lazily
         if self.use_cuda_graph and max_graph_batch is not None and max_graph_batch > 0:
             n_vis_est = (self.canvas_h // 16) * (self.canvas_w // 16)
             _, compute_dt = self.model._inference_amp_and_dtype(self.device)
             b_cap = min(int(max_graph_batch), _SharedDecodeGraphRunner.BUCKETS_GREEDY[-1])
             max_k = max(self.beam_size, self.dual_order_beam_size if self.dual_order_metals else 1)
-            bk_cap = max(64, b_cap, min(8, b_cap) * max_k)
+            bk_cap = max(64, b_cap, min(self.beam_pictures, b_cap) * max_k)
             self.model._get_decode_graph_runner(b_cap, n_vis_est, compute_dt, bk_needed=bk_cap)
 
     def close(self) -> None:
         if self._io_pool is not None:
             self._io_pool.shutdown(wait=False)
             self._io_pool = None
+        self._cpu.close()
+
+    def _kept(self) -> Dict[str, Any]:
+        """What the choice needs for every picture and what never changes."""
+        return dict(tok=self.tok, prior=self.prior, cfg=self.reranker_cfg, calibration=self.calibration)
 
     def _empty_result(self, return_atoms_bonds: bool, return_confidence: bool) -> Dict[str, Any]:
-        out: Dict[str, Any] = {"smiles": "", "molfile": ""}
+        out: Dict[str, Any] = {"smiles": "", "molfile": "", "kind": "none", "cxsmiles": ""}
         if return_confidence:
-            out["confidence"] = 0.0
+            out.update(confidence=0.0, confidence_graph=0.0, confidence_stereo=0.0, decision="none")
         if return_atoms_bonds:
             out["atoms"] = []
             out["bonds"] = []
@@ -295,13 +330,22 @@ class GammaOCSR:
         return_atoms_bonds: bool = False,
         return_confidence: bool = False,
     ) -> Dict[str, Any]:
-        """Thread-safe pure-CPU SMILES/molfile/2D-graph finalization (safe to call outside GPU lock)."""
+        """Thread-safe pure-CPU SMILES/molfile/2D-graph finalization (safe to call outside GPU lock).
+
+        A refused answer has an empty `smiles`, what was read stays in `cxsmiles` for the logs.
+        """
         if item is None:
             return self._empty_result(return_atoms_bonds, return_confidence)
-        smi, molfile, _ = cxsmiles_to_smiles_and_molfile(item.cxsmiles)
-        entry: Dict[str, Any] = {"smiles": smi, "molfile": molfile}
+        kind, usable = rules.settle(item.cxsmiles, item.raw_esmiles)
+        belief = self._confidence(item, kind)
+        if self.refuse and belief["decision"] == "none":
+            entry = self._empty_result(return_atoms_bonds, return_confidence)
+            entry.update(kind=kind, cxsmiles=item.cxsmiles, **(belief if return_confidence else {}))
+            return entry
+        smi, molfile, _ = cxsmiles_to_smiles_and_molfile(usable)
+        entry: Dict[str, Any] = {"smiles": smi, "molfile": molfile, "kind": kind, "cxsmiles": item.cxsmiles}
         if return_confidence:
-            entry["confidence"] = float(item.confidence)
+            entry.update(belief)
         if return_atoms_bonds:
             if item.xy_trace is not None and item.conf_trace is not None:
                 w_orig, h_orig = item.orig_wh
@@ -323,6 +367,19 @@ class GammaOCSR:
                 entry["atoms"] = []
                 entry["bonds"] = []
         return entry
+
+    def _confidence(self, item: GpuBatchItem, kind: str) -> Dict[str, Any]:
+        """Calibrated probabilities and what they allow: `confident`, `check` or `none` (nothing to give out)."""
+        if self.calibration is None or not item.signals:
+            p = dict(whole=float(item.confidence), graph=float(item.confidence), stereo=float(item.confidence))
+            sure = 1.1
+        else:
+            p = choice.confidence(self.calibration, item.signals, item.conf_trace, item.searched)
+            sure = float(self.calibration["confident_from"])
+        decision = "none" if kind in ("none", "repeat") else ("confident" if p["whole"] >= sure else "check")
+        if self.calibration is not None and p["graph"] < float(self.calibration.get("refuse_below", 0.0)):
+            decision = "none"
+        return dict(confidence=p["whole"], confidence_graph=p["graph"], confidence_stereo=p["stereo"], decision=decision)
 
     def _slice_cross_kv(
         self,
@@ -359,8 +416,8 @@ class GammaOCSR:
         save_kv_set: Optional[set[int]] = None,
         timed_out_items: Optional[set[int]] = None,
     ) -> None:
-        # Chunk escalated subset to <= 8 so B_esc * K <= 64 always fits Shared-Pool CUDA Graph buckets!
-        esc_bs = _SharedDecodeGraphRunner.BUCKETS_BEAM[-1] if self.use_cuda_graph else max(8, min(32, len(indices)))
+        # Pictures of one pass: the lanes `pictures * beams` must fit the static workspace.
+        esc_bs = self.beam_pictures if self.use_cuda_graph else max(8, min(32, len(indices)))
         # When len(indices) > esc_bs and cross_k points into ws_cross_k, snapshot the full escalated slice first
         # so chunk 0's in-place beam workspace writes never overwrite chunk 1's cross-KV!
         runner = self.model._decode_graph_runner
@@ -533,7 +590,7 @@ class GammaOCSR:
         """
         dual_k = self.dual_order_beam_size
         dual_esk = min(self.early_stop_k, dual_k)
-        dual_bs = _SharedDecodeGraphRunner.BUCKETS_BEAM[-1] if self.use_cuda_graph else max(8, min(24, len(dual_indices)))
+        dual_bs = self.beam_pictures if self.use_cuda_graph else max(8, min(24, len(dual_indices)))
         n_layers = self.model.n_layers
 
         for ds in range(0, len(dual_indices), dual_bs):
@@ -798,6 +855,7 @@ class GammaOCSR:
             )
 
             eff_k = 1 if self.mode == "greedy" else self.beam_size
+            skipped = [False] * B_ok
             is_adapt = (self.mode == "adaptive") and (eff_k > 1)
             use_dual_metals = self.dual_order_metals and (eff_k > 1) and (self.dual_order_beam_size > 0) and (self.dual_order_weight > 0.0)
             metal_kv_set: Optional[set[int]] = (
@@ -820,6 +878,8 @@ class GammaOCSR:
 
             if eff_k <= 1 or is_adapt:
                 slot_map: List[int] = list(range(B_ok))
+                # Metals always go to the beam search, so the fast answer to them would be thrown away.
+                skipped = [is_adapt and r == PREFIX_CANON for r in routes]
                 seqs, greedy_xy, min_conf, _, _ = self.model.generate_greedy(
                     cross_k[0],
                     self.tok.bos_token_id,
@@ -837,34 +897,25 @@ class GammaOCSR:
                     use_cuda_graph=self.use_cuda_graph,
                     out_slot_map=slot_map,
                     per_item_timeout_s=self.per_item_timeout_s,
+                    skip=skipped,
                 )
                 mc_cpu = min_conf.float().cpu().tolist()
                 raw_strs = [self.tok.decode(sq, skip_special=True) if sq else "" for sq in seqs]
 
+                chk_res: List[Tuple[bool, Optional[str], bool]] = [(is_adapt, None, False)] * B_ok
                 if is_adapt:
-                    w_carbon = self.reranker_cfg["w_carbon"]
-
-                    def _chk(b_i: int):
-                        if not seqs[b_i]:
-                            return (False, None, False)
-                        return _check_escalate_adaptive(
-                            raw_strs[b_i],
-                            float(mc_cpu[b_i]),
-                            routes[b_i],
-                            c16_cpu[b_i],
-                            p98_cpu[b_i],
-                            q3_cpu[b_i],
-                            conf_thresh=self.conf_thresh,
-                            head_pen_thresh=self.head_pen_thresh,
-                            w_carbon=w_carbon,
-                        )
-
-                    if self._io_pool is not None and B_ok >= 4:
-                        chk_res = list(self._io_pool.map(_chk, range(B_ok)))
-                    else:
-                        chk_res = [_chk(i) for i in range(B_ok)]
-                else:
-                    chk_res = [(False, None, False)] * B_ok
+                    read = [i for i in range(B_ok) if seqs[i] and not skipped[i]]
+                    keys = dict(
+                        conf_thresh=self.conf_thresh,
+                        head_pen_thresh=self.head_pen_thresh,
+                        w_carbon=self.reranker_cfg["w_carbon"],
+                    )
+                    checked = self._cpu.map(
+                        _check_escalate_adaptive,
+                        [((raw_strs[i], float(mc_cpu[i]), routes[i], c16_cpu[i], p98_cpu[i], q3_cpu[i]), keys) for i in read],
+                    )
+                    for i, r in zip(read, checked):
+                        chk_res[i] = r
 
                 esc_indices: List[int] = []
                 for b_i, (do_esc, exp_g, _) in enumerate(chk_res):
@@ -892,6 +943,8 @@ class GammaOCSR:
                     pre_expanded[b_i] = exp_g
 
                 if esc_indices:
+                    # Pictures of like size go together: a pass lasts as long as its longest answer.
+                    esc_indices.sort(key=lambda i: sum(c16_cpu[i]))
                     esc_set = set(esc_indices)
                     esc_order = esc_indices
                     self._run_beam_subset(
@@ -940,32 +993,31 @@ class GammaOCSR:
                         dual_item_rxy,
                     )
 
-            # Rerank: skip redundant pure_chem_head_score on 1-beam non-escalated items; parallelize across threads
-            def _rerank_one(b_i: int) -> Optional[RerankedPrediction]:
-                if b_i in timed_out_items or not item_beams[b_i]:
-                    return None
-                return rerank_beams(
-                    item_beams[b_i],
-                    self.tok,
-                    c16=c16_cpu[b_i],
-                    p98=p98_cpu[b_i],
-                    q3=q3_cpu[b_i],
-                    ring_xy_dists=item_rxy[b_i],
-                    prior=self.prior,
-                    cfg=self.reranker_cfg,
-                    length_penalty=self.length_penalty,
-                    pre_expanded=pre_expanded[b_i],
-                    compute_veto=False,
-                    per_item_timeout_s=self.per_item_timeout_s,
-                    dual_beams=dual_item_beams[b_i] or None,
-                    dual_ring_xy_dists=dual_item_rxy[b_i] or None,
-                    dual_weight=self.dual_order_weight,
+            # The choice among the variants of every picture.
+            ranked: List[Optional[RerankedPrediction]] = [None] * B_ok
+            has_beams = [i for i in range(B_ok) if i not in timed_out_items and item_beams[i]]
+            calls = [
+                (
+                    (item_beams[i],),
+                    dict(
+                        c16=c16_cpu[i],
+                        p98=p98_cpu[i],
+                        q3=q3_cpu[i],
+                        ring_xy_dists=item_rxy[i],
+                        length_penalty=self.length_penalty,
+                        pre_expanded=pre_expanded[i],
+                        compute_veto=False,
+                        per_item_timeout_s=self.per_item_timeout_s,
+                        dual_beams=dual_item_beams[i] or None,
+                        dual_ring_xy_dists=dual_item_rxy[i] or None,
+                        dual_weight=self.dual_order_weight,
+                        keep_groups=self.keep_records,
+                    ),
                 )
-
-            if self._io_pool is not None and len(esc_set) >= 2:
-                ranked = list(self._io_pool.map(_rerank_one, range(B_ok)))
-            else:
-                ranked = [_rerank_one(b_i) for b_i in range(B_ok)]
+                for i in has_beams
+            ]
+            for i, r in zip(has_beams, self._cpu.map(rerank_beams, calls, self._kept())):
+                ranked[i] = r
 
             # CoordConfHead: reuse greedy (xy, conf) directly for non-escalated crops; run batched pass ONLY for escalated!
             xy_all: List[Optional[List[Tuple[float, float]]]] = [None] * B_ok
@@ -1026,6 +1078,18 @@ class GammaOCSR:
                 conf_trace=cf_all[b_i],
                 orig_wh=orig_whs[b_i],
                 rxry=rxrys[b_i],
+                signals=rp.signals,
+                searched=b_i in esc_set,
+                route=routes[b_i],
+                record=(
+                    dict(route=routes[b_i], beams=item_beams[b_i], dual_beams=dual_item_beams[b_i], rxy=item_rxy[b_i], dual_rxy=dual_item_rxy[b_i],
+                         c16=c16_cpu[b_i],
+                         p98=p98_cpu[b_i], q3=q3_cpu[b_i], groups=rp.groups,
+                         greedy=(raw_strs[b_i], float(mc_cpu[b_i]), choice.trace_signals(greedy_cf[b_i] if greedy_cf else None))
+                         if (eff_k <= 1 or is_adapt) and not skipped[b_i] else None)
+                    if self.keep_records
+                    else None
+                ),
             )
         return out_items
 
@@ -1129,5 +1193,5 @@ class GammaOCSR:
         )
 
 
-# Preferred public alias for ODAN-OCSR Delta (`512x640`, 224-token `<h>` + optional `mol_gate`).
-DeltaOCSR = GammaOCSR
+# The names that ORACLE and older notebooks import.
+DeltaOCSR = GammaOCSR = EpsilonOCSR

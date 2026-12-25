@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 from rdkit import Chem
 
-from gamma_ocsr import (
+from epsilon_ocsr import (
     OdanBetaTokenizer,
     cxsmiles_to_smiles_and_molfile,
     expand_odan_beta_esmiles,
@@ -12,7 +12,7 @@ from gamma_ocsr import (
     rerank_beams,
     resolve_abbreviation_to_star,
 )
-from gamma_ocsr.remote import decode_image, encode_image
+from epsilon_ocsr.remote import decode_image, encode_image
 
 
 def test_bundled_abbreviations_load():
@@ -105,7 +105,7 @@ def test_remote_encode_decode_roundtrip():
 def test_swiglu_fuse_gate_up_exact_parity():
     try:
         import torch
-        from gamma_ocsr.model import SwiGLU
+        from epsilon_ocsr.model import SwiGLU
     except ImportError as exc:
         import pytest
         pytest.skip(f"optional dep missing: {exc}")
@@ -139,7 +139,7 @@ def test_rerank_single_beam_pre_expanded_matches_full():
 def test_build_cross_attn_mask_none_and_additive():
     try:
         import torch
-        from gamma_ocsr.beta_model import OdanBetaOCSRModel
+        from epsilon_ocsr.beta_model import OdanBetaOCSRModel
     except ImportError as exc:
         import pytest
         pytest.skip(f"optional dep missing: {exc}")
@@ -158,7 +158,7 @@ def test_build_cross_attn_mask_none_and_additive():
 def test_prepare_one_image_and_pack_prepared_crops():
     try:
         import torch
-        from gamma_ocsr.interface import PreprocessedCrop, _pack_prepared_crops, _prepare_one_image
+        from epsilon_ocsr.interface import PreprocessedCrop, _pack_prepared_crops, _prepare_one_image
     except ImportError as exc:
         import pytest
         pytest.skip(f"optional dep missing: {exc}")
@@ -179,7 +179,7 @@ def test_prepare_one_image_and_pack_prepared_crops():
 
 def test_canonical_resonance_guards_mof_and_isolates_fragments():
     import time
-    from gamma_ocsr.metal_canon_v4 import canon_v3
+    from epsilon_ocsr.metal_canon_v4 import canon_v3
 
     # MOF-лиганд (триазинтрибензоат, 33 атома, 36 сопряжённых связей) и 4-карбоксипорфирин
     # раньше вешали C++ RDKit ResonanceMolSupplier на >5 минут; с фрагментным гардом — миллисекунды.
@@ -220,7 +220,7 @@ def test_rerank_beams_respects_per_item_timeout():
 
 
 def test_delta_v2_2_tokenizer_and_eta_hapticity_roundtrip_and_graph():
-    from gamma_ocsr import (
+    from epsilon_ocsr import (
         evaluate_plausibility,
         expand_odan_beta_esmiles,
         is_n4_macrocycle_metal,
@@ -304,8 +304,8 @@ def test_delta_v2_2_tokenizer_and_eta_hapticity_roundtrip_and_graph():
 def test_mol_gate_head_optional_architecture():
     try:
         import torch
-        from gamma_ocsr import DeltaOCSR, GammaOCSR
-        from gamma_ocsr.beta_model import ChemGraphHead
+        from epsilon_ocsr import DeltaOCSR, GammaOCSR
+        from epsilon_ocsr.beta_model import ChemGraphHead
     except ImportError as exc:
         import pytest
         pytest.skip(f"optional dep missing: {exc}")
@@ -323,8 +323,8 @@ def test_mol_gate_head_optional_architecture():
 def test_decode_per_item_timeout_returns_empty(monkeypatch):
     try:
         import torch
-        import gamma_ocsr.beta_model as bm
-        from gamma_ocsr.beta_model import OdanBetaOCSRModel
+        import epsilon_ocsr.beta_model as bm
+        from epsilon_ocsr.beta_model import OdanBetaOCSRModel
     except ImportError as exc:
         import pytest
         pytest.skip(f"optional dep missing: {exc}")
@@ -397,7 +397,7 @@ def test_rerank_beams_metal_dual_order_w070_and_zero_organic_diff():
     esmi_s_right = f"<ord:spatial>{right_smi}<sep>"
     esmi_s_wrong = f"<ord:spatial>{wrong_smi}<sep>"
 
-    from gamma_ocsr.beta_esmiles import compute_chem_graph_targets
+    from epsilon_ocsr.beta_esmiles import compute_chem_graph_targets
     c16, p98 = compute_chem_graph_targets(esmi_c_right)
 
     prim = [
@@ -430,11 +430,11 @@ def test_predict_prepared_gpu_metal_dual_order_single_pass_and_ws_safety():
         from contextlib import nullcontext
         import numpy as np
         import torch
-        from gamma_ocsr import DeltaOCSR
-        from gamma_ocsr.beta_esmiles import compute_chem_graph_targets
-        from gamma_ocsr.chem_plausibility import _default_prior
-        from gamma_ocsr.interface import PreprocessedCrop
-        from gamma_ocsr.reranker import DEFAULT_RERANKER_CFG
+        from epsilon_ocsr import DeltaOCSR
+        from epsilon_ocsr.beta_esmiles import compute_chem_graph_targets
+        from epsilon_ocsr.chem_plausibility import _default_prior
+        from epsilon_ocsr.interface import PreprocessedCrop
+        from epsilon_ocsr.reranker import DEFAULT_RERANKER_CFG
     except ImportError as exc:
         import pytest
         pytest.skip(f"optional dep missing: {exc}")

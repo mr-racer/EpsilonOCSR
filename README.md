@@ -1,44 +1,75 @@
-# GammaOCSR / Delta OCSR
+# Epsilon OCSR
 
-Standalone inference package for **ODAN-OCSR Gamma & Delta OCSR (`v1.1` / `v2.2`)** — a compact (`~54M` parameters) vision-autoregressive OCSR model covering organic molecules, stereochemistry, organometallic coordination complexes (dative bonds, compact `<h>` η-ligands, counterions), superatom abbreviations, and Markush structures.
+Reads a picture of one chemical structure from an article and returns SMILES, a molfile, the 2D graph in picture pixels and
+the probability that the answer is right. Covers organic molecules with stereochemistry, metal complexes with dative and η
+bonds, Markush templates, cut bonds and repeat brackets. The model has about 54 M parameters and runs on one GPU.
 
-## Key Features
+This repository continues [GammaOCSR](https://github.com/mr-racer/GammaOCSR) with its history. Old names `DeltaOCSR` and
+`GammaOCSR` still work as aliases, the import name is now `epsilon_ocsr`.
 
-- **Auto-detected checkpoint architecture (`Gamma` 222-tok `448×576` & `Delta` 224-tok `<h>` `512×640` + optional `mol_gate` weights)** via `DeltaOCSR` (alias for `GammaOCSR`).
-- **Native `bf16` + fused SwiGLU + `channels_last` ConvNeXt-Small FPN encoder** (isotropic padding from checkpoint `resolution`, chunked streaming `cross-KV` into a shared static workspace to keep peak VRAM low).
-- **Shared-pool CUDA Graphs (`use_cuda_graph=True`)**: pure PyTorch (zero `g++` / Triton / TensorRT dependencies), ONE shared `graph_pool_handle()` + static `cap=128` workspace across greedy/beam buckets with seamless eager fallback for sequences `> 128` tokens.
-- **Auto-routing (`<ord:spatial>` / `<ord:canon>`)** via built-in `ChemGraphHead` (98-element presence + 16 multiplicity/topology channels + 3-class `IonChargeHead`).
-- **Adaptive beam search (`greedy -> beam-8`)** with shared un-repeated cross-KV, active-batch compaction, tail-patience early stopping (`early_stop_k=6`, `early_stop_patience=24` kills looping straggler beams without truncating genuine longer hypotheses), and optional grammar-constrained fallback.
-- **Full Gamma v1.1 reranker**: Marginal MAP + `ChemGraphHead` + `IonChargeHead` + Tier-1/Tier-2 chemical plausibility (`csd_ml_reference.json`) + 2D `<r>` ring grounding + `metal-coord-canon-v4` (`canon_v3`).
-- **2D atom graph via `CoordConfHead`**: reuses greedy `(xy, conf)` traces directly for non-escalated crops (~80-85% of inputs) and runs one `< 1 ms` teacher-forced pass only for escalated crops.
-- **Two-stage CPU/GPU split API**: `preprocess_image()` → `predict_prepared_gpu()` → `postprocess_item()` (overlapped automatically in multi-batch `predict_images()` and directly callable from thread-pool workers).
-- **Celery remote interface (`gamma_ocsr.remote`)**: wire-compatible with `molscribe.remote` / `rxnscribe.molscribe_client.CeleryMolScribe`.
-
-## Installation
+## Install
 
 ```bash
 pip install .
 ```
 
-## Quick Usage
+Weights are not in the repository. File: `epsilon_ocsr_v1.pt`, sha256 `e18383b76dd774885d2c97e121e26215ec6581f833cda960bbe4387f94515293`.
+
+## Use
 
 ```python
-from gamma_ocsr import GammaOCSR
+from epsilon_ocsr import EpsilonOCSR
 
-model = GammaOCSR(
-    "odan_ocsr_gamma_v1_1_best.pt",
-    device="cuda",
-    dtype="bf16",
-    mode="adaptive",
-    beam_size=8,
-    early_stopping=True,
-)
+if __name__ == "__main__":
+    model = EpsilonOCSR("epsilon_ocsr_v1.pt", device="cuda", max_graph_batch=64)
+    for x in model.predict_images(["crop1.png", "crop2.png"], batch_size=64, return_atoms_bonds=True, return_confidence=True):
+        print(x["decision"], round(x["confidence"], 2), x["smiles"])
+    model.close()
+```
 
-preds = model.predict_images(
-    ["crop1.png", "crop2.png"],
-    batch_size=32,
-    return_atoms_bonds=True,
-    return_confidence=True,
-)
-print(preds[0]["smiles"], preds[0]["confidence"], len(preds[0]["atoms"]))
+A server splits the work into three steps, the first and the last may run in threads:
+`preprocess_image()` → `predict_prepared_gpu()` → `postprocess_item()`.
+
+## What comes back
+
+| Field | Meaning |
+|---|---|
+| `smiles`, `molfile` | the structure; empty when the model refuses |
+| `kind` | `molecule`, `markush`, `fragment` (cut bonds), `repeat` (a bracket with a letter), `none` |
+| `confidence` | probability that the whole answer is right |
+| `confidence_graph`, `confidence_stereo` | the graph is right; the stereo is right given the graph |
+| `decision` | `confident`, `check` or `none` |
+| `cxsmiles` | what was read, also for a refused answer |
+| `atoms`, `bonds` | the 2D graph, `px` and `py` are pixels of the crop |
+
+Rules for giving out a structure:
+
+- A bracket with a number is written out. A bracket with a letter (`n`, `x`) gives no structure, because the picture does not fix one molecule.
+- A cut bond and an unknown ligand stay a star `*`.
+- When the probability of the graph is below `refuse_below` (0.2), `smiles` is empty. `EpsilonOCSR(..., refuse=False)` returns it anyway.
+- Ligands are bound by dative or covalent bonds, never as separate ions.
+
+## How it decides
+
+1. The encoder reads the picture and predicts the elements, their counts and charges.
+2. A picture without metals gets one fast pass. When it is unsure, and always for metals, a beam search follows. Metals are searched in two orders of writing.
+3. Variants that are the same molecule are joined. For metals a small linear rule picks the answer, for the rest the plain score does.
+4. Two linear formulas turn the numbers of the search into probabilities.
+
+The rule and the formulas live in `epsilon_ocsr/data/epsilon_calibration.json` and belong to these weights only. For older
+weights pass `calibration=None`.
+
+## Speed settings
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `max_graph_batch` | – | largest batch, the memory is taken at the start |
+| `beam_pictures` | 16 | pictures in one pass of the beam search; 8 saves memory, metals become about 10% slower |
+| `cpu_workers` | 6 | separate processes for the choice among the variants; 0 keeps it in the main process |
+| `per_item_timeout_s` | 5 | time limit per picture, a late picture comes back empty |
+
+## Tests
+
+```bash
+python -m pytest tests
 ```

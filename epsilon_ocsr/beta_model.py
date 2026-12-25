@@ -339,13 +339,17 @@ class _SharedDecodeGraphRunner:
 
     - Uses ONE `torch.cuda.graph_pool_handle()` across all `(b_bucket, beam_k, has_vis_mask)` graphs
       so intermediate activation memory is reused instead of multiplied per bucket.
-    - Uses ONE static workspace (`ws_cross_k/v`, `ws_self_k/v`, `ws_scratch_k/v`) shared across greedy
-      and beam buckets (`cap=128` covers ~95%+ of prod tokens; steps >= 128 fall back seamlessly to eager).
+    - Uses ONE static workspace (`ws_cross_k/v`, `ws_self_k/v`, `ws_scratch`) shared across greedy
+      and beam buckets (steps beyond `cap` fall back to eager).
     - Pure PyTorch (zero `g++` / Triton / TensorRT dependencies).
     """
 
     BUCKETS_GREEDY = (1, 2, 4, 8, 16, 32, 64)
-    BUCKETS_BEAM = (1, 2, 4, 8)
+    BUCKETS_BEAM = (1, 2, 4, 8, 16, 32)
+    # Pictures in one beam pass and the length covered by the static workspace. The decoder is limited by the thread that
+    # launches the steps, not by the GPU, so wider passes are nearly free in time and cost only memory.
+    BEAM_PICTURES = 16
+    CAP = 192
 
     def __init__(
         self,
@@ -383,16 +387,13 @@ class _SharedDecodeGraphRunner:
                 for _ in range(self.n_layers)
             ]
             self.ws_vis_mask = torch.zeros((self.b_max, 1, 1, self.n_vis), device=self.device, dtype=dtype)
-            self.ws_self_k = [
-                torch.zeros((self.bk_max, self.nh, self.cap, self.hd), device=self.device, dtype=dtype)
-                for _ in range(self.n_layers)
-            ]
-            self.ws_self_v = [
-                torch.zeros((self.bk_max, self.nh, self.cap, self.hd), device=self.device, dtype=dtype)
-                for _ in range(self.n_layers)
-            ]
-            self.ws_scratch_k = torch.empty((self.bk_max, self.nh, self.cap, self.hd), device=self.device, dtype=dtype)
-            self.ws_scratch_v = torch.empty((self.bk_max, self.nh, self.cap, self.hd), device=self.device, dtype=dtype)
+            # One block for the keys and values of all layers: a beam reorder is one gather instead of two per layer.
+            self.ws_self = torch.zeros(
+                (2 * self.n_layers, self.bk_max, self.nh, self.cap, self.hd), device=self.device, dtype=dtype
+            )
+            self.ws_self_k = [self.ws_self[li] for li in range(self.n_layers)]
+            self.ws_self_v = [self.ws_self[self.n_layers + li] for li in range(self.n_layers)]
+            self.ws_scratch = torch.empty_like(self.ws_self)
             self.ws_tok_in = torch.zeros((self.bk_max, 1), device=self.device, dtype=torch.long)
             self.ws_pos_t = torch.zeros((1,), device=self.device, dtype=torch.long)
             self.ws_arange_cap = torch.arange(self.cap, device=self.device, dtype=torch.long).view(1, 1, 1, self.cap)
@@ -414,6 +415,13 @@ class _SharedDecodeGraphRunner:
             if b >= n:
                 return b
         return buckets[-1]
+
+    def reorder(self, index: torch.Tensor, n_old: int, length: int) -> None:
+        """Lines `index` of the first `n_old` self-attention lines take the first places, addresses stay the same."""
+        n_new = index.shape[0]
+        part = self.ws_scratch[:, :n_new, :, :length, :]
+        torch.index_select(self.ws_self[:, :n_old, :, :length, :], 1, index, out=part)
+        self.ws_self[:, :n_new, :, :length, :].copy_(part)
 
     def can_fit(self, b_img: int, beam_k: int, n_vis: int) -> bool:
         if n_vis != self.n_vis:
@@ -763,7 +771,7 @@ class OdanBetaOCSRModel(nn.Module):
             new_b = max(b_needed, r.b_max if r is not None else 16)
             new_bk = max(bk_needed, new_b, r.bk_max if r is not None else 64)
             self._decode_graph_runner = None
-            r = _SharedDecodeGraphRunner(self, b_max=new_b, n_vis=n_vis, dtype=compute_dt, cap=128, bk_max=new_bk)
+            r = _SharedDecodeGraphRunner(self, b_max=new_b, n_vis=n_vis, dtype=compute_dt, cap=_SharedDecodeGraphRunner.CAP, bk_max=new_bk)
             self._decode_graph_runner = r
         return r
 
@@ -951,10 +959,12 @@ class OdanBetaOCSRModel(nn.Module):
         use_cuda_graph: bool = True,
         out_slot_map: Optional[List[int]] = None,
         per_item_timeout_s: Optional[float] = None,
+        skip: Optional[Sequence[bool]] = None,
     ) -> Tuple[List[List[int]], List[List[Tuple[float, float]]], torch.Tensor, torch.Tensor, torch.Tensor]:
         """Fast static-KV greedy decoding with Shared-Pool CUDA Graphs, zero per-token CPU sync, and compaction.
 
         Supports scalar `prefix_id: int` or per-item `prefix_id: Tensor[(B,)]` for mixed organic/metal batches.
+        Rows marked in `skip` leave at once with an empty answer: pictures that go to the beam search whatever is read here.
         Returns `(token_ids, xy_traces, min_conf, pred_counts_16, pred_presence_98)`.
         """
         device = self.embed_tokens.weight.device
@@ -1044,6 +1054,9 @@ class OdanBetaOCSRModel(nn.Module):
                 out_xy[:, 2, :] = torch.sigmoid(cc[:, :2]).to(compute_dt)  # type: ignore[index]
             if out_cf is not None and c_prob0 is not None:
                 out_cf[:, 2] = c_prob0.to(compute_dt)
+            if skip is not None and any(skip):
+                nxt = torch.where(torch.tensor(list(skip), device=device), eos_id, nxt)
+                out_ids[:, 2] = nxt
             cur_fin = nxt.eq(eos_id)
 
             eff_sync = max(1, min(sync_every, 4 if B <= 4 else sync_every))
@@ -1060,7 +1073,7 @@ class OdanBetaOCSRModel(nn.Module):
                 if graph_active:
                     assert runner is not None
                     if end_pos > runner.cap:
-                        # Seamless fallback to eager for rare sequences > 128 tokens (no truncation, no 362-len graphs)
+                        # Seamless fallback to eager for sequences longer than `cap` (no truncation)
                         new_cap = min(max_seq, max(end_pos, runner.cap * 2))
                         self_k = [
                             torch.empty((n_act, nh, new_cap, Hd), device=device, dtype=compute_dt)
@@ -1212,7 +1225,7 @@ class OdanBetaOCSRModel(nn.Module):
 
         Optimizations (100% mathematically faithful to `length_penalty` + `min_conf`):
         - Un-repeated `(B, nh, N_vis, Hd)` cross-attention K/V shared across all `K` beams via `(B, nh, K, Hd)` queries.
-        - Shared-pool CUDA Graphs (`cap=128`) with automatic eager fallback for sequences > 128 tokens.
+        - Shared-pool CUDA Graphs with automatic eager fallback for sequences longer than `cap`.
         - Optional `early_stop_k` stops beam search once `early_stop_k` finished hypotheses exist (cuts looping tails).
         - Active-batch compaction drops completed crops from `B_act` on the fly.
         """
@@ -1478,17 +1491,7 @@ class OdanBetaOCSRModel(nn.Module):
                 if graph_active:
                     assert runner is not None
                     nk = n_act * K
-                    for li in range(self.n_layers):
-                        torch.index_select(
-                            runner.ws_self_k[li][:nk, :, :end_pos, :], 0, flat_par,
-                            out=runner.ws_scratch_k[:nk, :, :end_pos, :],
-                        )
-                        runner.ws_self_k[li][:nk, :, :end_pos, :].copy_(runner.ws_scratch_k[:nk, :, :end_pos, :])
-                        torch.index_select(
-                            runner.ws_self_v[li][:nk, :, :end_pos, :], 0, flat_par,
-                            out=runner.ws_scratch_v[:nk, :, :end_pos, :],
-                        )
-                        runner.ws_self_v[li][:nk, :, :end_pos, :].copy_(runner.ws_scratch_v[:nk, :, :end_pos, :])
+                    runner.reorder(flat_par, nk, end_pos)
                 else:
                     assert scratch_k is not None and scratch_v is not None
                     for li in range(self.n_layers):
@@ -1551,22 +1554,7 @@ class OdanBetaOCSRModel(nn.Module):
                                 runner.ws_vis_mask[:n_act].copy_(runner.ws_vis_mask[:n_act].index_select(0, order))
                             all_orig[:n_act] = all_orig[:n_act].index_select(0, order)
                             nk_old = n_act * K
-                            nk_new = n_alive * K
-                            for li in range(self.n_layers):
-                                torch.index_select(
-                                    runner.ws_self_k[li][:nk_old, :, :end_pos, :], 0, keep_bk,
-                                    out=runner.ws_scratch_k[:nk_new, :, :end_pos, :],
-                                )
-                                runner.ws_self_k[li][:nk_new, :, :end_pos, :].copy_(
-                                    runner.ws_scratch_k[:nk_new, :, :end_pos, :]
-                                )
-                                torch.index_select(
-                                    runner.ws_self_v[li][:nk_old, :, :end_pos, :], 0, keep_bk,
-                                    out=runner.ws_scratch_v[:nk_new, :, :end_pos, :],
-                                )
-                                runner.ws_self_v[li][:nk_new, :, :end_pos, :].copy_(
-                                    runner.ws_scratch_v[:nk_new, :, :end_pos, :]
-                                )
+                            runner.reorder(keep_bk, nk_old, end_pos)
                         else:
                             if attn_mask is not None:
                                 attn_mask = attn_mask[keep].contiguous()
