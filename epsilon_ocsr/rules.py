@@ -85,6 +85,8 @@ def settle(cx: str, raw: str = "") -> Tuple[str, str]:
     if not cx:
         return "none", ""
     marks = SGROUP.findall(cx)
+    if raw.count("|Sg:") > len(marks):  # the bracket names an atom that does not exist and got lost on the way
+        return "repeat", ""
     if "Sg:n:" in cx:
         if not marks or not all(n.strip().isdigit() and int(n) > 1 for _, n in marks):
             return "repeat", ""

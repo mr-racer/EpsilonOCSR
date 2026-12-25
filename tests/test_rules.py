@@ -20,6 +20,8 @@ def same(a, b):
     ("<ord:spatial>*Cc1ccccc1<sep><a>0:Ph</a>", "molecule", "C(c1ccccc1)c1ccccc1"),
     ("<ord:spatial>CCC1CCCC1<sep>|Sg:n:4:3:ht|", "molecule", "CCC1CCCCCC1"),
     ("<ord:spatial>CCO<sep>|Sg:n:1:1-2:ht|", "repeat", ""),
+    ("<ord:spatial>*C1OC(O)CC1<sep><a>0:R1</a>|Sg:n:7:n:ht|", "repeat", ""),
+    ("<ord:spatial>CCO<sep>|Sg:n:9:3:ht|", "repeat", ""),
     ("<ord:spatial>*COCCN<sep><a>0:R1</a>|Sg:n:2,3,4:2:ht|", "markush", "*COCCOCCN"),
 ])
 def test_settle(raw, kind, smiles):
