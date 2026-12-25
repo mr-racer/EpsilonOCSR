@@ -32,9 +32,19 @@ def test_refusal_can_be_switched_off():
     assert out["smiles"] == "Cc1ccccc1" and out["decision"] == "none"
 
 
+def test_metals_need_a_higher_belief():
+    eng = _engine(0.0)
+    p = eng.postprocess_item(_item(), return_confidence=True)["confidence"]
+    eng.calibration.update(confident_from=p - 0.01, confident_from_metal=p + 0.01)
+    metal = GpuBatchItem("Cl[Pd]Cl", "<ord:canon>[Cl][Pd][Cl]", [], 0.9, None, None, (64, 64), (1.0, 1.0),
+                         signals=dict.fromkeys(choice.SIGNALS, 0.5))
+    assert eng.postprocess_item(_item(), return_confidence=True)["decision"] == "confident"
+    assert eng.postprocess_item(metal, return_confidence=True)["decision"] == "check"
+
+
 def test_shipped_settings_fit_the_code():
     cal = choice.load()
-    assert set(cal["choice"]) == {"metal"} and 0 < cal["refuse_below"] < cal["confident_from"] < 1
+    assert set(cal["choice"]) == {"metal"} and 0 < cal["refuse_below"] < cal["confident_from"] <= cal["confident_from_metal"] < 1
     for part in ("searched", "greedy"):
         for name in ("whole", "graph", "stereo"):
             assert len(cal[part][name]["weights"]) == len(choice.SIGNALS) + len(choice.TRACE)

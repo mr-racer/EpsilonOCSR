@@ -13,7 +13,7 @@ This repository continues [GammaOCSR](https://github.com/mr-racer/GammaOCSR) wit
 pip install .
 ```
 
-Weights are not in the repository. File: `epsilon_ocsr_v1.pt`, sha256 `e18383b76dd774885d2c97e121e26215ec6581f833cda960bbe4387f94515293`.
+Weights are not in the repository. File: `epsilon_ocsr_v1.pt`, sha256 `0a6f68004099ea57c526996627c89459dc41b8e33ec36f455d82640dd7bcc29f`.
 
 ## Use
 
@@ -38,7 +38,7 @@ A server splits the work into three steps, the first and the last may run in thr
 | `kind` | `molecule`, `markush`, `fragment` (cut bonds), `repeat` (a bracket with a letter), `none` |
 | `confidence` | probability that the whole answer is right |
 | `confidence_graph`, `confidence_stereo` | the graph is right; the stereo is right given the graph |
-| `decision` | `confident`, `check` or `none` |
+| `decision` | `confident` (probability from 0.9, for metal complexes from 0.95), `check` or `none` |
 | `cxsmiles` | what was read, also for a refused answer |
 | `atoms`, `bonds` | the 2D graph, `px` and `py` are pixels of the crop |
 

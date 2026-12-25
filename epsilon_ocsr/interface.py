@@ -37,7 +37,7 @@ from .eta_esmiles import make_gamma_v2_tokenizer
 from .fast_inference import ImageSource, _check_escalate_adaptive, open_image_source
 from .graph import cxsmiles_to_smiles_and_molfile, extract_graph_from_esmiles
 from .image_io import isotropic_pad_to_uint8, normalize_uint8_batch_gpu
-from .reranker import DEFAULT_RERANKER_CFG, RerankedPrediction, rerank_beams
+from .reranker import DEFAULT_RERANKER_CFG, RerankedPrediction, _has_metal_in_cxsmiles, rerank_beams
 from .smiles_grammar import generate_beam_grammar_constrained
 from .spatial_esmiles import PREFIX_CANON, PREFIX_SPATIAL
 
@@ -376,6 +376,8 @@ class EpsilonOCSR:
         else:
             p = choice.confidence(self.calibration, item.signals, item.conf_trace, item.searched)
             sure = float(self.calibration["confident_from"])
+            if _has_metal_in_cxsmiles(item.cxsmiles):  # complexes in articles are harder than those of the fit
+                sure = float(self.calibration.get("confident_from_metal", sure))
         decision = "none" if kind in ("none", "repeat") else ("confident" if p["whole"] >= sure else "check")
         if self.calibration is not None and p["graph"] < float(self.calibration.get("refuse_below", 0.0)):
             decision = "none"
