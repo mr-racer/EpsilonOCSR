@@ -13,7 +13,7 @@ This repository continues [GammaOCSR](https://github.com/mr-racer/GammaOCSR) wit
 pip install .
 ```
 
-Weights are not in the repository. File: `epsilon_ocsr_v1.pt`, sha256 `0a6f68004099ea57c526996627c89459dc41b8e33ec36f455d82640dd7bcc29f`.
+Weights are not in the repository. File: `epsilon_ocsr_v1_1.pt`, sha256 `bf39afd507c947c4f58f359d6ca37a6168d77bb32cbf213859103c647bc70cf8`.
 
 ## Use
 
@@ -21,7 +21,7 @@ Weights are not in the repository. File: `epsilon_ocsr_v1.pt`, sha256 `0a6f68004
 from epsilon_ocsr import EpsilonOCSR
 
 if __name__ == "__main__":
-    model = EpsilonOCSR("epsilon_ocsr_v1.pt", device="cuda", max_graph_batch=64)
+    model = EpsilonOCSR("epsilon_ocsr_v1_1.pt", device="cuda", max_graph_batch=64)
     for x in model.predict_images(["crop1.png", "crop2.png"], batch_size=64, return_atoms_bonds=True, return_confidence=True):
         print(x["decision"], round(x["confidence"], 2), x["smiles"])
     model.close()

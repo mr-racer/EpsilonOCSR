@@ -22,7 +22,7 @@ from .metal_canon_v4 import canon_v3, canonical_equiv_key, drawn_smiles_v4, is_n
 from .rules import settle, settle_esmiles
 from .reranker import DEFAULT_RERANKER_CFG, RerankedPrediction, rerank_beams
 
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 
 __all__ = [
     "AdaptedOSPrior",
